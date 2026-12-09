@@ -582,8 +582,7 @@ class PrefillHold:
         sched = self._scheduler
         ordering = sched.ordering
         if ordering.reorder_running_prefills:
-            now = time.time()
-            chunks = sorted(chunks, key=lambda r: ordering.bounded_key(r, now))
+            chunks = sorted(chunks, key=ordering.key)
         else:
             chunks = sorted(chunks, key=lambda r: r.arrival_time)
         for req in chunks:
@@ -622,10 +621,8 @@ class PrefillHold:
         then `waiting` and `async_kv_waiting` merged as `_next_waiting_queue`
         picks."""
         sched = self._scheduler
-        key = sched.ordering.bounded_key
-        now = time.time()
         merged = heapq.merge(
-            sched.waiting, sched.async_kv_waiting, key=lambda r: key(r, now)
+            sched.waiting, sched.async_kv_waiting, key=sched.ordering.key
         )
         head = itertools.islice(
             itertools.chain(sched.kv_holding_waiting, merged), _MAX_QUEUE_SCAN

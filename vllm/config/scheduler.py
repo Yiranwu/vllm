@@ -206,9 +206,11 @@ class SchedulerConfig:
       value means earlier handling) and time of arrival deciding any ties).
     - "shortest_prefill_first" means requests with fewer prompt tokens left to
       prefill are handled first: waiting requests by the tokens their prefix
-      cache hit leaves (with a KV connector, the hit is known once the request
-      has been looked up), and running prefill chunks by the tokens not yet
-      computed. Bounded by `shortest_prefill_first_max_wait`.
+      cache hit leaves, and running prefill chunks by the tokens not yet
+      computed. With a KV connector, a waiting request's hit is known once it
+      has been looked up; until then it follows the others in order of
+      arrival. Preempted requests go first, as do those waiting longer than
+      `shortest_prefill_first_max_wait`.
       `cache_aware_admission_window` has no effect under this policy."""
 
     disable_chunked_mm_input: bool = False

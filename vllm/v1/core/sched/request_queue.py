@@ -3,7 +3,6 @@
 
 import heapq
 import itertools
-import time
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
@@ -57,9 +56,10 @@ class RequestQueue(ABC):
         queues that do not sort by key, and for requests not in the queue."""
         return
 
-    def refresh_top(self, k: int) -> None:
-        """Re-sort those of the first `k` requests whose ordering key changed.
-        A no-op for queues that do not sort by key."""
+    def refresh(self, now: float, k: int) -> None:
+        """Re-sort the requests whose ordering key may have changed with no
+        `rekey`: the first `k`, and those the time `now` moves. A no-op for
+        queues that do not sort by key."""
         return
 
     @abstractmethod
@@ -138,94 +138,55 @@ class KeyedRequestQueue(RequestQueue):
     """A queue that hands out the request with the smallest `key(request)`.
     Ties go to the request queued first.
 
-    A request's key is computed when it is queued, and `rekey` recomputes it
-    for a request whose key has changed since. Keys that change with no event
-    to re-key on (`volatile`) are also recomputed for the head on every peek,
-    which catches a head whose key grew, and for the first requests by
-    `refresh_top`, which catches one near the head whose key shrank.
-
-    With `max_wait`, requests that arrived more than that many seconds ago go
-    first, in arrival order.
+    A request's key is computed when it is queued. `rekey` recomputes it for a
+    request whose key has changed since, and `refresh` for the first requests
+    and, with `rekey_after`, those that arrived that many seconds ago.
     """
 
     def __init__(
-        self,
-        key: Callable[[Request], Any],
-        volatile: bool = False,
-        max_wait: float | None = None,
+        self, key: Callable[[Request], Any], rekey_after: float | None = None
     ) -> None:
         self._key = key
-        self._volatile = volatile
-        self._max_wait = max_wait
+        self._rekey_after = rekey_after
         # Heap of (key, seq, request). Removal is lazy: a heap entry is live
         # only while it is the one `_entries` holds for its request.
         self._heap: list[tuple[Any, int, Request]] = []
         self._entries: dict[Request, tuple[Any, int, Request]] = {}
         self._seq = itertools.count()
-        # With `max_wait`: heap of (arrival time, seq, request), live while
-        # the request's entry has that seq.
+        # With `rekey_after`: heap of (arrival time, seq, request) of the
+        # requests arrived after `_refreshed_to`, live while the request's
+        # entry has that seq.
         self._by_arrival: list[tuple[float, int, Request]] = []
-        # The last peeked request, until requests enter or leave the queue.
-        self._peeked: Request | None = None
+        self._refreshed_to = float("-inf")
 
     def add_request(self, request: Request) -> None:
         """Add a request to the queue at the position of its key."""
         entry = (self._key(request), next(self._seq), request)
         self._entries[request] = entry
         heapq.heappush(self._heap, entry)
-        if self._max_wait:
+        if self._rekey_after and request.arrival_time > self._refreshed_to:
             heapq.heappush(self._by_arrival, (request.arrival_time, entry[1], request))
-        self._peeked = None
 
-    def _overdue_head(self) -> Request | None:
-        """The earliest-arrived request, if it has waited `max_wait`."""
-        assert self._max_wait is not None
-        by_arrival = self._by_arrival
-        while by_arrival:
-            arrival_time, seq, request = by_arrival[0]
-            entry = self._entries.get(request)
-            if entry is not None and entry[1] == seq:
-                overdue = time.time() - arrival_time >= self._max_wait
-                return request if overdue else None
-            heapq.heappop(by_arrival)
-        return None
-
-    def _head(self) -> Request:
-        if self._max_wait and (request := self._overdue_head()) is not None:
-            return request
+    def _head(self) -> tuple[Any, int, Request]:
         heap = self._heap
         while heap:
             entry = heap[0]
-            request = entry[2]
-            if self._entries.get(request) is not entry:
-                heapq.heappop(heap)
-                continue
-            if not self._volatile or (key := self._key(request)) == entry[0]:
-                return request
-            # Re-sort the head by its current key. It stays the head if no
-            # other request's key is smaller, which the next pass finds.
-            entry = (key, entry[1], request)
-            self._entries[request] = entry
-            heapq.heapreplace(heap, entry)
+            if self._entries.get(entry[2]) is entry:
+                return entry
+            heapq.heappop(heap)
         raise IndexError("the queue is empty")
 
     def pop_request(self) -> Request:
-        """Pop the request `peek_request` returns: the one it last returned,
-        if no request has entered or left the queue since."""
-        request = self._peeked
-        if request is None:
-            request = self._head()
-        self._peeked = None
-        if self._heap[0][2] is request:
-            heapq.heappop(self._heap)
+        """Pop the request with the smallest key."""
+        request = self._head()[2]
+        heapq.heappop(self._heap)
         del self._entries[request]
         self._drop_dead_entries()
         return request
 
     def peek_request(self) -> Request:
-        """Peek at the request that goes first without removing it."""
-        self._peeked = self._head()
-        return self._peeked
+        """Peek at the request with the smallest key without removing it."""
+        return self._head()[2]
 
     def prepend_request(self, request: Request) -> None:
         """Add a request to the queue at the position of its key.
@@ -244,28 +205,32 @@ class KeyedRequestQueue(RequestQueue):
         """Remove a specific request from the queue."""
         if self._entries.pop(request, None) is None:
             raise ValueError("the request is not in the queue")
-        self._peeked = None
         self._drop_dead_entries()
 
     def remove_requests(self, requests: Iterable[Request]) -> None:
         """Remove multiple specific requests from the queue."""
         for request in requests:
             self._entries.pop(request, None)
-        self._peeked = None
         self._drop_dead_entries()
 
     def rekey(self, request: Request) -> None:
         if request in self._entries:
-            peeked = self._peeked
             self.add_request(request)
-            self._peeked = peeked
             self._drop_dead_entries()
 
-    def refresh_top(self, k: int) -> None:
+    def refresh(self, now: float, k: int) -> None:
+        stale = []
+        if self._rekey_after:
+            self._refreshed_to = now - self._rekey_after
+            by_arrival = self._by_arrival
+            while by_arrival and by_arrival[0][0] <= self._refreshed_to:
+                _, seq, request = heapq.heappop(by_arrival)
+                entry = self._entries.get(request)
+                if entry is not None and entry[1] == seq:
+                    stale.append(request)
         heap = self._heap
         # Walk the heap from its root, smallest entry first.
         frontier = [(heap[0], 0)] if heap else []
-        changed = []
         while frontier and k > 0:
             entry, i = heapq.heappop(frontier)
             for child in range(2 * i + 1, min(2 * i + 3, len(heap))):
@@ -274,8 +239,8 @@ class KeyedRequestQueue(RequestQueue):
             if self._entries.get(request) is entry:
                 k -= 1
                 if self._key(request) != entry[0]:
-                    changed.append(request)
-        for request in changed:
+                    stale.append(request)
+        for request in stale:
             self.rekey(request)
 
     def _drop_dead_entries(self) -> None:
@@ -285,7 +250,9 @@ class KeyedRequestQueue(RequestQueue):
             self._heap = sorted(entries.values())
         if len(self._by_arrival) > 2 * len(entries) + 16:
             self._by_arrival = sorted(
-                (r.arrival_time, seq, r) for _, seq, r in entries.values()
+                (r.arrival_time, seq, r)
+                for _, seq, r in entries.values()
+                if r.arrival_time > self._refreshed_to
             )
 
     def __bool__(self) -> bool:
@@ -297,24 +264,12 @@ class KeyedRequestQueue(RequestQueue):
         return len(self._entries)
 
     def __iter__(self) -> Iterator[Request]:
-        """Iterate over the queue in the order it hands out requests, by the
-        keys last computed."""
-        overdue = set()
-        if self._max_wait:
-            now = time.time()
-            by_arrival = self._by_arrival[:]
-            while by_arrival and now - by_arrival[0][0] >= self._max_wait:
-                _, seq, request = heapq.heappop(by_arrival)
-                entry = self._entries.get(request)
-                if entry is not None and entry[1] == seq:
-                    overdue.add(request)
-                    yield request
+        """Iterate over the queue, smallest key first."""
         heap = self._heap[:]
         while heap:
             entry = heapq.heappop(heap)
-            request = entry[2]
-            if self._entries.get(request) is entry and request not in overdue:
-                yield request
+            if self._entries.get(entry[2]) is entry:
+                yield entry[2]
 
 
 class TalliedRequestQueue(RequestQueue):
@@ -359,8 +314,8 @@ class TalliedRequestQueue(RequestQueue):
     def rekey(self, request: Request) -> None:
         self._queue.rekey(request)
 
-    def refresh_top(self, k: int) -> None:
-        self._queue.refresh_top(k)
+    def refresh(self, now: float, k: int) -> None:
+        self._queue.refresh(now, k)
 
     def __bool__(self) -> bool:
         return bool(self._queue)

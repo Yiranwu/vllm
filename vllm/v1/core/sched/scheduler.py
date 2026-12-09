@@ -58,11 +58,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
-from vllm.v1.core.sched.request_queue import (
-    RequestQueue,
-    TalliedRequestQueue,
-    sort_among_slots,
-)
+from vllm.v1.core.sched.request_queue import RequestQueue, TalliedRequestQueue
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -806,7 +802,7 @@ class Scheduler(SchedulerInterface):
         )
 
         if self.ordering.reorder_running_prefills and len(self._inflight_prefills) > 1:
-            self._reorder_running_prefills()
+            self.ordering.sort_running_prefills(self.running, self._inflight_prefills)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -1297,7 +1293,6 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens + num_external_computed_tokens
                     )
                     assert num_computed_tokens <= request.num_tokens
-                    self.ordering.on_prefix_lookup(request, num_computed_tokens)
                     # DSV41 SWA bounded replay: a KV load that carries the
                     # window is taken as is; any other hit no longer than the
                     # replayed window would be recomputed in full and save
@@ -1326,6 +1321,7 @@ class Scheduler(SchedulerInterface):
                         effective_computed_tokens = max(
                             0, num_computed_tokens - self.prefix_replay_tokens
                         )
+                    self.ordering.on_prefix_lookup(request, effective_computed_tokens)
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
                         continue
@@ -3096,18 +3092,6 @@ class Scheduler(SchedulerInterface):
         tally = self.queued_workload_tally
         return queue if tally is None else TalliedRequestQueue(queue, tally)
 
-    def _reorder_running_prefills(self) -> None:
-        """Sort the running prefill chunks by the scheduling policy's key among
-        the positions they hold. Decodes keep theirs."""
-        inflight_prefills = self._inflight_prefills
-        key = self.ordering.bounded_key
-        now = time.time()
-        reordered = sort_among_slots(
-            self.running, lambda r: key(r, now) if r in inflight_prefills else None
-        )
-        if reordered is not None:
-            self.running = reordered
-
     def _rekey_waiting(self, request: Request) -> None:
         """Re-sort a waiting request whose ordering key may have changed."""
         if self.ordering.key_changes is not KeyChanges.NEVER:
@@ -3122,10 +3106,9 @@ class Scheduler(SchedulerInterface):
             return self.waiting
         if not self.waiting:
             return async_kv
-        key = self.ordering.bounded_key
-        now = time.time()
+        key = self.ordering.key
         async_head, head = async_kv.peek_request(), self.waiting.peek_request()
-        return async_kv if key(async_head, now) < key(head, now) else self.waiting
+        return async_kv if key(async_head) < key(head) else self.waiting
 
     def _admits_inflight_kv_load(self) -> bool:
         """Whether a new async KV load stays within --max-num-inflight-kv-loads."""

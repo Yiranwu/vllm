@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import random
+import time
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -409,7 +410,7 @@ def test_iteration_workload_of_decodes_and_waiting_requests():
     )
 
 
-@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+@pytest.mark.parametrize("policy", ["fcfs", "priority", "shortest_prefill_first"])
 def test_queued_workload_covers_every_waiting_queue(policy):
     scheduler = create_scheduler(
         scheduling_policy=policy, enable_logging_iteration_details=True
@@ -1837,22 +1838,99 @@ def test_shortest_prefill_first_bounds_wait(max_wait, expected):
     assert [r.req_id for r in output.scheduled_new_reqs] == expected
 
 
+def test_shortest_prefill_first_bounds_wait_of_queued_request(monkeypatch):
+    """A request that passes the bound while queued is no longer passed over,
+    however many shorter requests are queued with it."""
+    scheduler, long, short = _long_and_short(
+        scheduling_policy="shortest_prefill_first",
+        shortest_prefill_first_max_wait=5,
+        max_num_seqs=1,
+    )
+    shorts = create_requests(num_requests=80, num_tokens=40)
+    scheduler.add_request(long)
+    for request in shorts:
+        request.arrival_time = short.arrival_time
+        scheduler.add_request(request)
+
+    now = long.arrival_time + 5.5
+    monkeypatch.setattr(time, "time", lambda: now)
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["long"]
+
+
 @pytest.mark.parametrize(
-    "long_hit, expected", [(0, ["short", "long"]), (192, ["long", "short"])]
+    "hits, expected",
+    [
+        # No lookup yet: the connector may still hit either prompt.
+        (None, ["long", "short"]),
+        ({"long": 0, "short": 0}, ["short", "long"]),
+        # The external hit leaves `long` with fewer tokens to compute.
+        ({"long": 192, "short": 0}, ["long", "short"]),
+    ],
 )
-def test_shortest_prefill_first_uses_looked_up_connector_hits(long_hit, expected):
-    """A hit only the KV connector has counts once a lookup has reported it,
-    also for a request that is not at the head of the queue."""
+def test_shortest_prefill_first_uses_known_connector_hits(hits, expected):
+    """With a KV connector, a waiting request is ordered only once a lookup
+    has told the scheduler its hit."""
     scheduler, long, short = _long_and_short(
         scheduling_policy="shortest_prefill_first",
         use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
     )
     scheduler.add_request(long)
     scheduler.add_request(short)
-    scheduler.ordering.on_prefix_lookup(long, long_hit)
+    for request in (long, short):
+        if hits is not None:
+            scheduler.ordering.on_prefix_lookup(request, hits[request.request_id])
 
     output = scheduler.schedule()
     assert [r.req_id for r in output.scheduled_new_reqs] == expected
+
+
+def test_shortest_prefill_first_follows_a_hit_that_grows_while_queued():
+    """`b` shares the prompt of `a`, which is still prefilling when `b` and the
+    shorter `c` are queued. Once `a` leaves budget for another request, `b`
+    has fewer tokens left to prefill than `c`."""
+    scheduler = create_scheduler(
+        scheduling_policy="shortest_prefill_first",
+        enable_prefix_caching=True,
+        max_num_batched_tokens=64,
+        max_num_seqs=2,
+    )
+    a, b = create_requests(
+        num_requests=2, num_tokens=400, same_prompt=True, req_ids=["a", "b"]
+    )
+    c = create_requests(num_requests=2, num_tokens=200, req_ids=["unused", "c"])[1]
+    b.arrival_time, c.arrival_time = a.arrival_time + 1, a.arrival_time + 2
+
+    scheduler.add_request(a)
+    admitted = []
+    for step in range(8):
+        output = scheduler.schedule()
+        admitted += [r.req_id for r in output.scheduled_new_reqs]
+        req_ids = list(output.num_scheduled_tokens)
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=[[] for _ in req_ids]),
+        )
+        if step == 0:
+            scheduler.add_request(b)
+            scheduler.add_request(c)
+    assert admitted == ["a", "b"]
+
+
+def test_shortest_prefill_first_resumes_preempted_request_first():
+    """A preempted request is not passed over by shorter waiting requests."""
+    scheduler, long, short = _long_and_short(scheduling_policy="shortest_prefill_first")
+    scheduler.add_request(long)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=["long"], sampled_token_ids=[[0]]),
+    )
+    scheduler.add_request(short)
+    scheduler.running.remove(long)
+    scheduler._preempt_request(long, 0.0)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["long", "short"]
 
 
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):
@@ -5501,6 +5579,28 @@ def test_keyed_request_queue_follows_rekeyed_and_removed_requests():
         "2",
     ]
     assert not queue
+
+
+def test_keyed_request_queue_refresh_re_sorts_aged_requests():
+    """`refresh` re-keys the requests that have reached the age `rekey_after`,
+    here 3 s, past which the key puts a request first."""
+    clock = [1000.0]
+    requests = create_requests_with_priority(
+        num_requests=6,
+        priorities=list(range(6)),
+        arrival_times=[1000.0 - i for i in range(6)],
+    )
+    queue = KeyedRequestQueue(
+        lambda r: (clock[0] - r.arrival_time < 3, r.priority), rekey_after=3
+    )
+    for request in requests:
+        queue.add_request(request)
+    assert [r.request_id for r in queue] == ["3", "4", "5", "0", "1", "2"]
+
+    clock[0] += 2
+    assert queue.peek_request() is requests[3]
+    queue.refresh(clock[0], k=0)
+    assert [r.request_id for r in queue] == ["1", "2", "3", "4", "5", "0"]
 
 
 def test_priority_scheduling_fcfs_fallback():
