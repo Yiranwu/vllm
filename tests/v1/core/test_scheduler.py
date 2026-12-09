@@ -1747,6 +1747,114 @@ def test_cache_aware_admission_requires_fcfs_and_prefix_caching(kwargs: dict):
     assert not scheduler.ordering.refreshes_queues
 
 
+def _long_and_short(**kwargs) -> tuple[Scheduler, Request, Request]:
+    """A scheduler with a 200-token request `long` queued ahead of a 40-token
+    request `short`."""
+    scheduler = create_scheduler(**kwargs)
+    long = create_requests(num_requests=1, num_tokens=200, req_ids=["long"])[0]
+    short = create_requests(num_requests=1, num_tokens=40, req_ids=["short"])[0]
+    short.arrival_time = long.arrival_time + 1
+    return scheduler, long, short
+
+
+@pytest.mark.parametrize(
+    "policy, expected",
+    [("fcfs", ["long", "short"]), ("shortest_prefill_first", ["short", "long"])],
+)
+def test_shortest_prefill_first_admits_shorter_prompt_first(policy, expected):
+    scheduler, long, short = _long_and_short(scheduling_policy=policy)
+    scheduler.add_request(long)
+    scheduler.add_request(short)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == expected
+
+
+def test_shortest_prefill_first_counts_the_prefix_cache_hit():
+    """Prompts of equal length are ordered by what the prefix cache leaves to
+    compute, not by arrival."""
+    scheduler, warm, cold = _setup_cache_aware(
+        scheduling_policy="shortest_prefill_first"
+    )
+    scheduler.add_request(cold)
+    scheduler.add_request(warm)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["warm", "cold"]
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "shortest_prefill_first"])
+def test_shortest_prefill_first_orders_running_prefill_chunks(policy):
+    """Of two running prefills whose chunks do not both fit in the token
+    budget, the one with fewer tokens left gets the budget first."""
+    scheduler, long, short = _long_and_short(
+        scheduling_policy=policy,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=48,
+    )
+
+    def step() -> dict[str, int]:
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[] for _ in req_ids],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        return output.num_scheduled_tokens
+
+    scheduler.add_request(long)
+    assert step() == {"long": 64}
+    scheduler.add_request(short)
+    # `long` is running ahead of `short` and takes its capped chunk first.
+    assert step() == {"long": 48, "short": 16}
+    # `short` now has 24 tokens left and `long` 88.
+    expected = {"short": 24, "long": 40}
+    if policy == "fcfs":
+        expected = {"long": 48, "short": 16}
+    assert step() == expected
+
+
+@pytest.mark.parametrize(
+    "max_wait, expected", [(0, ["short", "long"]), (5, ["long", "short"])]
+)
+def test_shortest_prefill_first_bounds_wait(max_wait, expected):
+    """A request waiting longer than the bound is no longer passed over."""
+    scheduler, long, short = _long_and_short(
+        scheduling_policy="shortest_prefill_first",
+        shortest_prefill_first_max_wait=max_wait,
+    )
+    long.arrival_time -= 10
+    scheduler.add_request(long)
+    scheduler.add_request(short)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == expected
+
+
+@pytest.mark.parametrize(
+    "long_hit, expected", [(0, ["short", "long"]), (192, ["long", "short"])]
+)
+def test_shortest_prefill_first_uses_looked_up_connector_hits(long_hit, expected):
+    """A hit only the KV connector has counts once a lookup has reported it,
+    also for a request that is not at the head of the queue."""
+    scheduler, long, short = _long_and_short(
+        scheduling_policy="shortest_prefill_first",
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    scheduler.add_request(long)
+    scheduler.add_request(short)
+    scheduler.ordering.on_prefix_lookup(long, long_hit)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == expected
+
+
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):
     """Drive a remote-KV request `r2` to the resume point (async load complete)
     while another request `r1` is already decoding, so the step is throttle-

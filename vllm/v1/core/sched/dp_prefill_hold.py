@@ -579,11 +579,17 @@ class PrefillHold:
 
     def _prefill_queue(self, chunks: list["Request"]) -> Iterator[int]:
         """Yield queued requests' tokens left to prefill in admission order."""
-        for req in sorted(chunks, key=lambda r: r.arrival_time):
+        sched = self._scheduler
+        ordering = sched.ordering
+        if ordering.reorder_running_prefills:
+            now = time.time()
+            chunks = sorted(chunks, key=lambda r: ordering.bounded_key(r, now))
+        else:
+            chunks = sorted(chunks, key=lambda r: r.arrival_time)
+        for req in chunks:
             remaining = req.num_tokens - req.num_computed_tokens
             if remaining > 0:
                 yield remaining
-        sched = self._scheduler
         num_prefill_tokens = sched.prefill_estimator.num_prefill_tokens
         # Free KV blocks if the last release stopped for lack of them.
         free = (
@@ -616,8 +622,10 @@ class PrefillHold:
         then `waiting` and `async_kv_waiting` merged as `_next_waiting_queue`
         picks."""
         sched = self._scheduler
+        key = sched.ordering.bounded_key
+        now = time.time()
         merged = heapq.merge(
-            sched.waiting, sched.async_kv_waiting, key=sched.ordering.key
+            sched.waiting, sched.async_kv_waiting, key=lambda r: key(r, now)
         )
         head = itertools.islice(
             itertools.chain(sched.kv_holding_waiting, merged), _MAX_QUEUE_SCAN
