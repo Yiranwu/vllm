@@ -200,10 +200,23 @@ class SchedulerConfig:
     policy: SchedulerPolicy = "fcfs"
     """The scheduling policy to use:
 
-    - "fcfs" means first come first served, i.e. requests are handled in order 
+    - "fcfs" means first come first served, i.e. requests are handled in order
       of arrival.
     - "priority" means requests are handled based on given priority (lower
-      value means earlier handling) and time of arrival deciding any ties)."""
+      value means earlier handling) and time of arrival deciding any ties;
+      see `priority_aging_time` to prevent starvation of low-priority requests."""
+
+    priority_aging_time: float | None = Field(
+        default=None, gt=0.0, le=1e9, allow_inf_nan=False
+    )
+    """Under the "priority" policy, the seconds of waiting that raise a request
+    by one priority level, so that lower-priority requests are not starved by
+    a steady stream of higher-priority ones: a request of priority `p_low` goes
+    ahead of requests of priority `p_high < p_low` that arrive more than
+    `(p_low - p_high) * priority_aging_time` seconds after it. Requests are
+    ordered by `arrival_time + priority_aging_time * priority`, which costs
+    nothing per step. None (default) keeps strict priority order. Ignored
+    under other policies."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -382,6 +395,7 @@ class SchedulerConfig:
             "max_num_encoder_input_tokens",
             "encoder_cache_size",
             "policy",
+            "priority_aging_time",
             "disable_chunked_mm_input",
             "scheduler_cls",
             "disable_hybrid_kv_cache_manager",
