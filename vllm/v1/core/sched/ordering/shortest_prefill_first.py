@@ -4,7 +4,7 @@ import time
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from vllm.v1.core.sched.ordering.base import KeyChanges, Ordering, OrderingContext
+from vllm.v1.core.sched.ordering.base import Ordering, OrderingContext
 from vllm.v1.core.sched.request_queue import KeyedRequestQueue, RequestQueue
 from vllm.v1.request import Request, RequestStatus
 
@@ -27,8 +27,6 @@ class ShortestPrefillFirstOrdering(Ordering):  # unref: ignore[unused-class]
     in arrival order. Preempts the last running request, as FCFS does.
     """
 
-    # A streaming session's token count moves with each input chunk.
-    key_changes = KeyChanges.ON_EVENT
     refreshes_queues = True
     reorder_running_prefills = True
 
