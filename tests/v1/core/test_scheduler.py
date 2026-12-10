@@ -5581,28 +5581,6 @@ def test_keyed_request_queue_follows_rekeyed_and_removed_requests():
     assert not queue
 
 
-def test_keyed_request_queue_refresh_re_sorts_aged_requests():
-    """`refresh` re-keys the requests that have reached the age `rekey_after`,
-    here 3 s, past which the key puts a request first."""
-    clock = [1000.0]
-    requests = create_requests_with_priority(
-        num_requests=6,
-        priorities=list(range(6)),
-        arrival_times=[1000.0 - i for i in range(6)],
-    )
-    queue = KeyedRequestQueue(
-        lambda r: (clock[0] - r.arrival_time < 3, r.priority), rekey_after=3
-    )
-    for request in requests:
-        queue.add_request(request)
-    assert [r.request_id for r in queue] == ["3", "4", "5", "0", "1", "2"]
-
-    clock[0] += 2
-    assert queue.peek_request() is requests[3]
-    queue.refresh(clock[0], k=0)
-    assert [r.request_id for r in queue] == ["1", "2", "3", "4", "5", "0"]
-
-
 def test_priority_scheduling_fcfs_fallback():
     """Test that FCFS behavior is maintained when all
     requests have same priority."""

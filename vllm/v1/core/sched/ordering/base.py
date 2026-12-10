@@ -52,10 +52,11 @@ class Ordering:
         """The request with the smallest key is admitted first.
 
         May read the clock and the request's state, so it can change while the
-        request is queued. The scheduler also calls it outside the queues, to
-        decide between the heads of two waiting queues and to estimate the
-        order waiting requests are admitted in. A queue that does not sort by
-        `key` must still hand out requests in an order consistent with it."""
+        request is queued. The scheduler also calls it outside the queues: to
+        decide between the heads of two waiting queues, to sort running prefill
+        chunks, and to estimate the order prefills run in. A queue that does
+        not sort by `key` must still hand out requests in an order consistent
+        with it."""
         return (request.arrival_time,)
 
     def create_queue(self) -> RequestQueue:
@@ -88,7 +89,7 @@ class Ordering:
         return running[-1]
 
     def on_prefix_lookup(self, request: Request, num_hit_tokens: int) -> None:
-        """The scheduler looked up the prefix hit of the waiting request at the
-        head of its queue: the local prefix cache and the KV connector together
-        save it computing `num_hit_tokens`. Must not change the queues."""
+        """The scheduler looked up the prefix hit of a waiting request: the
+        local prefix cache and the KV connector together save it computing
+        `num_hit_tokens`. Must not change the queues."""
         return

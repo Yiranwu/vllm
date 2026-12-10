@@ -56,10 +56,9 @@ class RequestQueue(ABC):
         queues that do not sort by key, and for requests not in the queue."""
         return
 
-    def refresh(self, now: float, k: int) -> None:
+    def refresh(self) -> None:
         """Re-sort the requests whose ordering key may have changed with no
-        `rekey`: the first `k`, and those the time `now` moves. A no-op for
-        queues that do not sort by key."""
+        `rekey`. A no-op for queues that track none."""
         return
 
     @abstractmethod
@@ -139,33 +138,22 @@ class KeyedRequestQueue(RequestQueue):
     Ties go to the request queued first.
 
     A request's key is computed when it is queued. `rekey` recomputes it for a
-    request whose key has changed since, and `refresh` for the first requests
-    and, with `rekey_after`, those that arrived that many seconds ago.
+    request whose key has changed since.
     """
 
-    def __init__(
-        self, key: Callable[[Request], Any], rekey_after: float | None = None
-    ) -> None:
+    def __init__(self, key: Callable[[Request], Any]) -> None:
         self._key = key
-        self._rekey_after = rekey_after
         # Heap of (key, seq, request). Removal is lazy: a heap entry is live
         # only while it is the one `_entries` holds for its request.
         self._heap: list[tuple[Any, int, Request]] = []
         self._entries: dict[Request, tuple[Any, int, Request]] = {}
         self._seq = itertools.count()
-        # With `rekey_after`: heap of (arrival time, seq, request) of the
-        # requests arrived after `_refreshed_to`, live while the request's
-        # entry has that seq.
-        self._by_arrival: list[tuple[float, int, Request]] = []
-        self._refreshed_to = float("-inf")
 
     def add_request(self, request: Request) -> None:
         """Add a request to the queue at the position of its key."""
         entry = (self._key(request), next(self._seq), request)
         self._entries[request] = entry
         heapq.heappush(self._heap, entry)
-        if self._rekey_after and request.arrival_time > self._refreshed_to:
-            heapq.heappush(self._by_arrival, (request.arrival_time, entry[1], request))
 
     def _head(self) -> tuple[Any, int, Request]:
         heap = self._heap
@@ -181,7 +169,6 @@ class KeyedRequestQueue(RequestQueue):
         request = self._head()[2]
         heapq.heappop(self._heap)
         del self._entries[request]
-        self._drop_dead_entries()
         return request
 
     def peek_request(self) -> Request:
@@ -218,42 +205,10 @@ class KeyedRequestQueue(RequestQueue):
             self.add_request(request)
             self._drop_dead_entries()
 
-    def refresh(self, now: float, k: int) -> None:
-        stale = []
-        if self._rekey_after:
-            self._refreshed_to = now - self._rekey_after
-            by_arrival = self._by_arrival
-            while by_arrival and by_arrival[0][0] <= self._refreshed_to:
-                _, seq, request = heapq.heappop(by_arrival)
-                entry = self._entries.get(request)
-                if entry is not None and entry[1] == seq:
-                    stale.append(request)
-        heap = self._heap
-        # Walk the heap from its root, smallest entry first.
-        frontier = [(heap[0], 0)] if heap else []
-        while frontier and k > 0:
-            entry, i = heapq.heappop(frontier)
-            for child in range(2 * i + 1, min(2 * i + 3, len(heap))):
-                heapq.heappush(frontier, (heap[child], child))
-            request = entry[2]
-            if self._entries.get(request) is entry:
-                k -= 1
-                if self._key(request) != entry[0]:
-                    stale.append(request)
-        for request in stale:
-            self.rekey(request)
-
     def _drop_dead_entries(self) -> None:
-        # Bounds the heaps at about twice the queue; a sorted list is a heap.
-        entries = self._entries
-        if len(self._heap) > 2 * len(entries) + 16:
-            self._heap = sorted(entries.values())
-        if len(self._by_arrival) > 2 * len(entries) + 16:
-            self._by_arrival = sorted(
-                (r.arrival_time, seq, r)
-                for _, seq, r in entries.values()
-                if r.arrival_time > self._refreshed_to
-            )
+        # Bounds the heap at about twice the queue; a sorted list is a heap.
+        if len(self._heap) > 2 * len(self._entries) + 16:
+            self._heap = sorted(self._entries.values())
 
     def __bool__(self) -> bool:
         """Check if queue has any requests."""
@@ -314,8 +269,8 @@ class TalliedRequestQueue(RequestQueue):
     def rekey(self, request: Request) -> None:
         self._queue.rekey(request)
 
-    def refresh(self, now: float, k: int) -> None:
-        self._queue.refresh(now, k)
+    def refresh(self) -> None:
+        self._queue.refresh()
 
     def __bool__(self) -> bool:
         return bool(self._queue)
