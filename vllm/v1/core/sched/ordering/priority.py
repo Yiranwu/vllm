@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import Any
 
-from vllm.v1.core.sched.ordering.base import KeyChanges, Ordering, OrderingContext
+from vllm.v1.core.sched.ordering.base import Ordering, OrderingContext
 from vllm.v1.request import Request
 
 
@@ -14,9 +14,6 @@ class PriorityOrdering(Ordering):  # unref: ignore[unused-class]
     seconds since it arrived. The current time cancels out between any two
     requests, so they are ordered by `arrival_time + A * priority`.
     """
-
-    # A streaming session's arrival time moves with each input chunk.
-    key_changes = KeyChanges.ON_EVENT
 
     def __init__(self, context: OrderingContext) -> None:
         super().__init__(context)
