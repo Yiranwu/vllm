@@ -416,7 +416,9 @@ class Scheduler(SchedulerInterface):
         # Shared by the scheduling policies that size decisions from the
         # prefill backlog.
         self.prefill_estimator = WaitingPrefillEstimator(
-            self.kv_cache_manager, self.prefix_replay_tokens
+            self.kv_cache_manager,
+            self.prefix_replay_tokens,
+            has_kv_connector=self.connector is not None,
         )
         # The scheduling policy: which request is admitted, or preempted, first.
         self.ordering = OrderingFactory.create_ordering(
@@ -425,7 +427,6 @@ class Scheduler(SchedulerInterface):
                 kv_cache_manager=self.kv_cache_manager,
                 prefill_estimator=self.prefill_estimator,
                 enable_prefix_caching=self.cache_config.enable_prefix_caching,
-                has_kv_connector=self.connector is not None,
             )
         )
         # Queues of waiting requests, in the order of the scheduling policy.
@@ -1321,7 +1322,9 @@ class Scheduler(SchedulerInterface):
                         effective_computed_tokens = max(
                             0, num_computed_tokens - self.prefix_replay_tokens
                         )
-                    self.ordering.on_prefix_lookup(request, effective_computed_tokens)
+                    self.prefill_estimator.record_lookup(
+                        request, effective_computed_tokens
+                    )
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
                         continue

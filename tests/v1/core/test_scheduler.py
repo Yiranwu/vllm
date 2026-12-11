@@ -1879,7 +1879,7 @@ def test_shortest_prefill_first_uses_known_connector_hits(hits, expected):
     scheduler.add_request(short)
     for request in (long, short):
         if hits is not None:
-            scheduler.ordering.on_prefix_lookup(request, hits[request.request_id])
+            scheduler.prefill_estimator.record_lookup(request, hits[request.request_id])
 
     output = scheduler.schedule()
     assert [r.req_id for r in output.scheduled_new_reqs] == expected

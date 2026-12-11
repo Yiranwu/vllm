@@ -25,7 +25,6 @@ class OrderingContext:
     kv_cache_manager: "KVCacheManager"
     prefill_estimator: "WaitingPrefillEstimator"
     enable_prefix_caching: bool
-    has_kv_connector: bool
 
 
 class Ordering:
@@ -87,9 +86,3 @@ class Ordering:
     def pick_victim(self, running: list[Request]) -> Request:
         """The running request to preempt when the KV cache is exhausted."""
         return running[-1]
-
-    def on_prefix_lookup(self, request: Request, num_hit_tokens: int) -> None:
-        """The scheduler looked up the prefix hit of a waiting request: the
-        local prefix cache and the KV connector together save it computing
-        `num_hit_tokens`. Must not change the queues."""
-        return
