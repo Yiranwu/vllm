@@ -1,12 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+
+@dataclass(slots=True)
+class _PrefixHit:
+    """What is known of a waiting request's prefix hit while its `num_tokens`
+    stays the same."""
+
+    num_tokens: int
+    num_cached: int = -1
+    """Local prefix-cache hit, -1 until probed."""
+    prefix: int = 0
+    """Cached prefix probed with `num_cached`, to tell when it grows."""
+    lookup_hit: int | None = None
+    """Local and external hit of the scheduler's last lookup."""
 
 
 class WaitingPrefillEstimator:
@@ -26,10 +41,7 @@ class WaitingPrefillEstimator:
         self.kv_cache_manager = kv_cache_manager
         self.prefix_replay_tokens = prefix_replay_tokens
         self.has_kv_connector = has_kv_connector
-        # (num_tokens, prefix-cache hit, probed cached prefix) of waiting requests.
-        self._cached_tokens = weakref.WeakKeyDictionary[Request, tuple[int, int, int]]()
-        # (num_tokens, local and external hit) of the last lookup of a request.
-        self._lookup_hits = weakref.WeakKeyDictionary[Request, tuple[int, int]]()
+        self._hits = weakref.WeakKeyDictionary[Request, _PrefixHit]()
 
     def num_prefill_tokens(self, request: Request) -> int:
         """Estimated tokens left to prefill for a waiting request: those not
@@ -62,22 +74,32 @@ class WaitingPrefillEstimator:
         local prefix cache and the KV connector together save it computing
         `num_hit_tokens`."""
         if self.has_kv_connector:
-            self._lookup_hits[request] = (request.num_tokens, num_hit_tokens)
+            self._hit(request).lookup_hit = num_hit_tokens
+
+    def _hit(self, request: Request) -> _PrefixHit:
+        """The request's entry, emptied when its `num_tokens` changed
+        (preemption, streaming input)."""
+        hit = self._hits.get(request)
+        if hit is None or hit.num_tokens != request.num_tokens:
+            hit = self._hits[request] = _PrefixHit(request.num_tokens)
+        return hit
 
     def _lookup_hit(self, request: Request) -> int | None:
-        hit = self._lookup_hits.get(request)
-        return hit[1] if hit is not None and hit[0] == request.num_tokens else None
+        hit = self._hits.get(request)
+        if hit is None or hit.num_tokens != request.num_tokens:
+            return None
+        return hit.lookup_hit
 
     def _num_cached_tokens(self, request: Request) -> int:
         """`get_num_cached_tokens`, redone only when num_tokens changes
-        (preemption) or more of the request's prefix has been cached since."""
+        or more of the request's prefix has been cached since."""
         kv_cache_manager = self.kv_cache_manager
-        cached = self._cached_tokens.get(request)
-        if cached is not None and cached[0] == request.num_tokens:
-            _, num_cached, prefix = cached
-            if kv_cache_manager.extend_cached_prefix(request, prefix) == prefix:
-                return num_cached
-        num_cached = kv_cache_manager.get_num_cached_tokens(request)
-        prefix = kv_cache_manager.extend_cached_prefix(request, num_cached)
-        self._cached_tokens[request] = (request.num_tokens, num_cached, prefix)
-        return num_cached
+        hit = self._hit(request)
+        if (
+            hit.num_cached >= 0
+            and kv_cache_manager.extend_cached_prefix(request, hit.prefix) == hit.prefix
+        ):
+            return hit.num_cached
+        hit.num_cached = kv_cache_manager.get_num_cached_tokens(request)
+        hit.prefix = kv_cache_manager.extend_cached_prefix(request, hit.num_cached)
+        return hit.num_cached
