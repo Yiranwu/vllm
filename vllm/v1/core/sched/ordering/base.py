@@ -41,8 +41,10 @@ class Ordering:
     refreshes_queues: bool = False
     """Whether `refresh_queues` does anything."""
     reorder_running_prefills: bool = False
-    """Whether running prefill chunks take the token budget in `key` order,
-    rather than the order they were admitted in."""
+    """Whether running prefill chunks take the token budget in `key` order:
+    among themselves and against the waiting requests, after the other running
+    requests. Otherwise they take it in the order they were admitted in, ahead
+    of the waiting requests."""
 
     def __init__(self, context: OrderingContext) -> None:
         self.context = context

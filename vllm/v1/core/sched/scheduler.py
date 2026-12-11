@@ -802,18 +802,37 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
-        if self.ordering.reorder_running_prefills and len(self._inflight_prefills) > 1:
-            self.ordering.sort_running_prefills(self.running, self._inflight_prefills)
+        ordering = self.ordering
+        # Whether running prefill chunks take the token budget in key order
+        # together with the waiting requests, after the other running requests.
+        merge_prefills = False
+        yielded: list[Request] = []
+        kv_blocked = False
+        if ordering.reorder_running_prefills and self._inflight_prefills:
+            if len(self._inflight_prefills) > 1:
+                ordering.sort_running_prefills(self.running, self._inflight_prefills)
+            merge_prefills = not defer_prefills
 
         # First, schedule the RUNNING requests.
-        def schedule_running() -> None:
+        def schedule_running(serve: set[Request] | None) -> None:
             nonlocal token_budget, input_budget, encoder_compute_budget
             nonlocal num_scheduled_encoder_inputs, drafts_needed, prefill_scheduled
+            nonlocal kv_blocked
             req_index = 0
             while req_index < len(self.running) and token_budget > 0:
                 request = self.running[req_index]
                 if input_budget <= draft_slots:
                     break
+
+                if serve is not None:
+                    if request not in serve:
+                        req_index += 1
+                        continue
+                elif merge_prefills and request.is_prefill_chunk:
+                    # Takes its turn among the waiting requests, in key order.
+                    yielded.append(request)
+                    req_index += 1
+                    continue
 
                 if self._needs_no_more_steps(request):
                     # Async scheduling: Avoid scheduling an extra step when we are
@@ -941,13 +960,18 @@ class Scheduler(SchedulerInterface):
 
                         # The request cannot be scheduled.
                         # Preempt the request the scheduling policy picks.
+                        if serve is not None and scheduled_new_reqs:
+                            # Requests admitted ahead of this chunk took the
+                            # blocks: it waits rather than preempt them.
+                            kv_blocked = True
+                            break
                         preempted_req = self.ordering.pick_victim(self.running)
 
                         # A deferred free will not help with immediate allocation.
                         if not self._request_blocks_can_be_freed(preempted_req):
                             break
 
-                        if preempted_req is not self.running[-1]:
+                        if serve is not None or preempted_req is not self.running[-1]:
                             preempted_encoder_inputs = scheduled_encoder_inputs.get(
                                 preempted_req.request_id
                             )
@@ -1082,7 +1106,11 @@ class Scheduler(SchedulerInterface):
                     if evictions:
                         running_encoder_evictions[request_id] = evictions
 
-        schedule_running()
+        schedule_running(None)
+        if yielded:
+            yielded.sort(key=ordering.key)
+            # Keeps new decodes from being padded into a step with a prefill.
+            prefill_scheduled = True
 
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.
@@ -1189,6 +1217,20 @@ class Scheduler(SchedulerInterface):
                     # Scheduling would exceed max_loras, skip.
                     skip_request(request_queue)
                     continue
+
+                if yielded:
+                    # Running prefill chunks ahead of this request go first.
+                    head_key = ordering.key(request)
+                    n = 0
+                    while n < len(yielded) and ordering.key(yielded[n]) < head_key:
+                        n += 1
+                    if n:
+                        schedule_running(set(yielded[:n]))
+                        del yielded[:n]
+                        if preempted_reqs or kv_blocked:
+                            stopped_on_kv = True
+                            break
+                        continue
 
                 num_external_computed_tokens = 0
                 load_kv_async = False
@@ -1761,6 +1803,9 @@ class Scheduler(SchedulerInterface):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+        if yielded:
+            schedule_running(set(yielded))
+            stopped_on_kv = stopped_on_kv or kv_blocked or bool(preempted_reqs)
         if not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
 
