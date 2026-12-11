@@ -1786,8 +1786,8 @@ def test_shortest_prefill_first_counts_the_prefix_cache_hit():
 
 @pytest.mark.parametrize("policy", ["fcfs", "shortest_prefill_first"])
 def test_shortest_prefill_first_orders_running_prefill_chunks(policy):
-    """Of two running prefills whose chunks do not both fit in the token
-    budget, the one with fewer tokens left gets the budget first."""
+    """Of two prefills whose chunks do not both fit in the token budget, the
+    one with fewer tokens left gets the budget first, running or waiting."""
     scheduler, long, short = _long_and_short(
         scheduling_policy=policy,
         max_num_batched_tokens=64,
@@ -1812,12 +1812,11 @@ def test_shortest_prefill_first_orders_running_prefill_chunks(policy):
     scheduler.add_request(long)
     assert step() == {"long": 64}
     scheduler.add_request(short)
-    # `long` is running ahead of `short` and takes its capped chunk first.
-    assert step() == {"long": 48, "short": 16}
-    # `short` now has 24 tokens left and `long` 88.
-    expected = {"short": 24, "long": 40}
-    if policy == "fcfs":
-        expected = {"long": 48, "short": 16}
+    # FCFS: `long` is running ahead of `short` and takes its capped chunk first.
+    expected = {"long": 48, "short": 16}
+    if policy == "shortest_prefill_first":
+        # `short` has 40 tokens to prefill and `long` 136.
+        expected = {"short": 40, "long": 24}
     assert step() == expected
 
 
