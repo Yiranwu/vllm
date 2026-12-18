@@ -836,7 +836,6 @@ class Scheduler(SchedulerInterface):
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
         running_encoder_evictions: dict[str, list[tuple[str, int]]] = {}
-        num_scheduled_encoder_inputs = 0
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
@@ -872,14 +871,23 @@ class Scheduler(SchedulerInterface):
 
         req_index = 0
 
+        def record_scheduled_tokens(request: Request, num_new_tokens: int) -> None:
+            nonlocal token_budget, input_budget, drafts_needed
+
+            num_scheduled_tokens[request.request_id] = num_new_tokens
+            token_budget -= num_new_tokens
+            input_budget -= num_new_tokens + draft_slots
+            drafts_needed = drafts_needed or not self._drafts_unused(
+                request, request.num_computed_tokens, num_new_tokens
+            )
+
         def schedule_running_request(
             request: Request, max_new_tokens: int | None = None
         ) -> bool:
             """Schedule a running request. Returns False to stop scheduling the
             running requests in this step."""
             nonlocal token_budget, input_budget, encoder_compute_budget
-            nonlocal num_scheduled_encoder_inputs, drafts_needed, prefill_scheduled
-            nonlocal req_index
+            nonlocal prefill_scheduled, req_index
             if self._needs_no_more_steps(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
                 # the in-flight steps reach request.max_tokens. We don't schedule
@@ -1053,10 +1061,6 @@ class Scheduler(SchedulerInterface):
                                     for i in preempted_encoder_inputs
                                 )
                                 encoder_compute_budget += num_embeds_to_restore
-                                if iteration_details is not None:
-                                    num_scheduled_encoder_inputs -= len(
-                                        preempted_encoder_inputs
-                                    )
                     else:
                         # Nothing of this step to roll back.
                         self.running.pop()
@@ -1081,12 +1085,7 @@ class Scheduler(SchedulerInterface):
             prefill_scheduled |= request.is_prefill_chunk
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
-            num_scheduled_tokens[request_id] = num_new_tokens
-            token_budget -= num_new_tokens
-            input_budget -= num_new_tokens + draft_slots
-            drafts_needed = drafts_needed or not self._drafts_unused(
-                request, request.num_computed_tokens, num_new_tokens
-            )
+            record_scheduled_tokens(request, num_new_tokens)
 
             # Speculative decode related.
             if request.spec_token_ids:
@@ -1116,8 +1115,6 @@ class Scheduler(SchedulerInterface):
                 )
             if encoder_inputs_to_schedule:
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
-                if iteration_details is not None:
-                    num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                 encoder_compute_budget = new_encoder_compute_budget
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 self._allocate_encoder_inputs(
@@ -1354,10 +1351,8 @@ class Scheduler(SchedulerInterface):
                 request_queue: RequestQueue, loads_only: bool
             ) -> bool:
                 """Try the queue head. Return False to stop waiting admission."""
-                nonlocal token_budget, input_budget, drafts_needed
-                nonlocal encoder_compute_budget, num_scheduled_encoder_inputs
+                nonlocal encoder_compute_budget, stopped_on_kv
                 nonlocal num_async_kv_loads, take_async_kv, has_sync_kv_loads
-                nonlocal stopped_on_kv
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
@@ -1898,15 +1893,10 @@ class Scheduler(SchedulerInterface):
                 req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(
                     request_id
                 )
-                num_scheduled_tokens[request_id] = num_new_tokens
-                token_budget -= num_new_tokens
-                input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
-                drafts_needed = drafts_needed or not self._drafts_unused(
-                    request, num_computed_tokens, num_new_tokens
-                )
+                record_scheduled_tokens(request, num_new_tokens)
                 if pad_spec_decode:
                     assert num_new_tokens == 1 + self.num_spec_tokens
                     scheduled_spec_decode_tokens[request_id] = [
@@ -1929,8 +1919,6 @@ class Scheduler(SchedulerInterface):
                     )
                 if encoder_inputs_to_schedule:
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
-                    if iteration_details is not None:
-                        num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                     encoder_compute_budget = new_encoder_compute_budget
                 if encoder_inputs_to_schedule or external_load_encoder_input:
                     self._allocate_encoder_inputs(
@@ -2028,7 +2016,9 @@ class Scheduler(SchedulerInterface):
             iteration_details.num_prefill_tokens = (
                 total_num_scheduled_tokens - iteration_details.num_decode_tokens
             )
-            iteration_details.num_encoder_inputs = num_scheduled_encoder_inputs
+            iteration_details.num_encoder_inputs = sum(
+                len(inputs) for inputs in scheduled_encoder_inputs.values()
+            )
             iteration_details.num_encoder_output_tokens = (
                 self.max_num_encoder_input_tokens - encoder_compute_budget
             )
