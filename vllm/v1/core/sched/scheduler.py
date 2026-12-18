@@ -59,7 +59,11 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
-from vllm.v1.core.sched.request_queue import RequestQueue, TalliedRequestQueue
+from vllm.v1.core.sched.request_queue import (
+    FCFSRequestQueue,
+    RequestQueue,
+    TalliedRequestQueue,
+)
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -1175,38 +1179,24 @@ class Scheduler(SchedulerInterface):
                 # Otherwise it preempted itself, and `req_index` already points
                 # at the next request.
                 req_index += 1
-        # The running prefill chunks not scheduled yet in this step, in the
-        # order they take the budget.
-        pending_chunks: deque[Request] = deque()
-
-        def schedule_next_chunk() -> bool:
-            """Schedule the first pending prefill chunk. Returns False if it ran
-            out of KV blocks, which ends prefill scheduling for the step."""
-            request = pending_chunks.popleft()
-            # A chunk drops out of `prefills` when it is preempted.
-            if request in prefills and not schedule_prefill_chunk(request):
-                pending_chunks.clear()
-                return False
-            return True
-
-        def schedule_remaining_chunks() -> bool:
-            """Schedule the pending prefill chunks while the budget lasts."""
-            while pending_chunks and token_budget > 0 and input_budget > draft_slots:
-                can_continue = schedule_next_chunk()
-                if not can_continue:
-                    return False
-            return True
-
+        # Only policies that order chunks against waiting requests need to
+        # carry them into the admission loop.
+        pending_chunks = FCFSRequestQueue()
         if schedule_prefills:
-            # The starved chunks went before the decodes.
             chunks = [request for request in prefills if request not in starved]
             if self.ordering.orders_running_prefills:
-                # They take their turn among the waiting requests, below.
-                pending_chunks.extend(sorted(chunks, key=self.ordering.key))
+                chunks.sort(key=self.ordering.key)
+                pending_chunks.extend(chunks)
                 prefill_scheduled = True
             else:
-                pending_chunks.extend(chunks)
-                schedule_remaining_chunks()
+                for chunk in chunks:
+                    if token_budget <= 0 or input_budget <= draft_slots:
+                        break
+                    if chunk not in prefills:
+                        continue
+                    can_continue = schedule_prefill_chunk(chunk)
+                    if not can_continue:
+                        break
 
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.
@@ -1231,11 +1221,15 @@ class Scheduler(SchedulerInterface):
         if self.lora_config and self.ec_connector is not None:
             self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
 
-        # Next, schedule the WAITING requests.
+        # Merge the pending running chunks with the waiting queues.
         stopped_on_kv = bool(preempted_reqs)
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        allow_waiting = (
+            not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL
+        )
+        if allow_waiting or pending_chunks:
             if (
-                self.ordering.refreshes_queues
+                allow_waiting
+                and self.ordering.refreshes_queues
                 and not defer_prefills
                 and token_budget > 0
                 and len(self.running) + self.num_waiting_for_streaming_input
@@ -1268,71 +1262,120 @@ class Scheduler(SchedulerInterface):
             max_async_kv_loads = (
                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
             )
+
+            def finish_waiting() -> None:
+                """Close admission before any remaining chunks can preempt."""
+                nonlocal allow_waiting
+                allow_waiting = False
+
+                # Restore skipped requests before counting waiting requests.
+                if step_skipped_kv_holding:
+                    self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
+                for request in step_started_kv_loads:
+                    self.kv_holding_waiting.add_request(request)
+                if step_skipped_waiting:
+                    self.waiting.prepend_requests(step_skipped_waiting)
+                if step_skipped_async_kv:
+                    self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
+
+                # DP prefill balancing: on a step that admitted prefills (release),
+                # record whether it was capacity-bound.
+                if not defer_prefills:
+                    _, num_waiting = self.get_request_counts()
+                    self.prefill_capacity_bound = num_waiting > len(
+                        self.deferred_waiting
+                    )
+
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+
+            def select_ready_waiting_queue(loads_only: bool) -> RequestQueue | None:
+                while True:
+                    if loads_only:
+                        # Async loads need neither a running slot nor token budget.
+                        if not (
+                            take_async_kv
+                            and self.scheduler_config.max_num_inflight_kv_loads
+                            and self._pause_state == PauseState.UNPAUSED
+                        ):
+                            return None
+                        queue = self.async_kv_waiting
+                    elif input_budget <= draft_slots:
+                        return None
+                    elif self.kv_holding_waiting:
+                        queue = self.kv_holding_waiting
+                    elif self._pause_state == PauseState.UNPAUSED:
+                        queue = self._next_waiting_queue(take_async_kv)
+                    else:
+                        return None
+                    if not queue:
+                        return None
+
+                    head = queue.peek_request()
+                    ready = self._handle_blocked_waiting_request(head)
+                    if not ready:
+                        skip_request(queue)
+                        continue
+                    # Resuming with deliverable output in flight could resample
+                    # a position that output later delivers.
+                    if head.num_stale_output_tokens and not head.drop_stale_output:
+                        skip_request(queue)
+                        continue
+                    if self.lora_config and waiting_lora_blocked(head):
+                        skip_request(queue)
+                        continue
+                    return queue
+
+            def select_next_queue(loads_only: bool) -> RequestQueue | None:
+                waiting_queue = None
+                if allow_waiting:
+                    waiting_queue = select_ready_waiting_queue(loads_only)
+                    if waiting_queue is None:
+                        finish_waiting()
+
+                if (
+                    not pending_chunks
+                    or token_budget <= 0
+                    or input_budget <= draft_slots
+                ):
+                    return waiting_queue
+                if waiting_queue is None:
+                    return pending_chunks
+                if loads_only:
+                    return waiting_queue
+
+                if self.ordering.chunk_goes_first(
+                    pending_chunks.peek_request(), waiting_queue.peek_request()
+                ):
+                    return pending_chunks
+                return waiting_queue
+
             while True:
-                # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
-                # in `running` but still hold a model-runner request slot.
+                # Paused streaming sessions still hold a model-runner slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
-                if not loads_only:
-                    # Among waiting requests, KV holders go first. Only they
-                    # can be admitted under PAUSED_NEW (e.g. async KV loads).
-                    request_queue = self.kv_holding_waiting
-                    if not request_queue and self._pause_state == PauseState.UNPAUSED:
-                        request_queue = self._next_waiting_queue(take_async_kv)
-                elif (
-                    take_async_kv
-                    and self.scheduler_config.max_num_inflight_kv_loads
-                    and self._pause_state == PauseState.UNPAUSED
-                ):
-                    # No running slot or token budget left: start async KV loads
-                    # only, which take neither until their KV has arrived.
-                    request_queue = self.async_kv_waiting
-                else:
-                    break
-                if not request_queue or (
-                    not loads_only and input_budget <= draft_slots
-                ):
+                request_queue = select_next_queue(loads_only)
+                if request_queue is None:
                     break
 
-                request = request_queue.peek_request()
-                request_id = request.request_id
-
-                ready_to_schedule = self._handle_blocked_waiting_request(request)
-                if not ready_to_schedule:
-                    skip_request(request_queue)
-                    continue
-
-                if request.num_stale_output_tokens and not request.drop_stale_output:
-                    # Deliverable stale output still in flight: resuming now
-                    # could resample a position that output later delivers.
-                    # It drains within the pipeline depth.
-                    skip_request(request_queue)
-                    continue
-
-                # Check that adding the request still respects the max_loras constraint.
-                if self.lora_config and waiting_lora_blocked(request):
-                    # Scheduling would exceed max_loras, skip.
-                    skip_request(request_queue)
-                    continue
-
-                # The next running prefill chunk may go first even if the
-                # waiting request already holds KV blocks.
-                if (
-                    pending_chunks
-                    and not loads_only
-                    and self.ordering.chunk_goes_first(pending_chunks[0], request)
-                ):
-                    can_continue = schedule_next_chunk()
+                if request_queue is pending_chunks:
+                    chunk = pending_chunks.pop_request()
+                    if chunk not in prefills:  # Already preempted.
+                        continue
+                    can_continue = schedule_prefill_chunk(chunk)
                     if not can_continue or preempted_reqs:
                         stopped_on_kv = True
-                        break
-                    # The chunk took budget: see what is left for this request.
+                        if allow_waiting:
+                            finish_waiting()
+                        if not can_continue:
+                            break
                     continue
 
+                # Admit the selected waiting request.
+                request = request_queue.peek_request()
+                request_id = request.request_id
                 num_external_computed_tokens = 0
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
@@ -1554,7 +1597,8 @@ class Scheduler(SchedulerInterface):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
                     if request_queue is not self.async_kv_waiting:
-                        break
+                        finish_waiting()
+                        continue
                     take_async_kv = False
                     continue
 
@@ -1568,7 +1612,8 @@ class Scheduler(SchedulerInterface):
                 ):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
-                    break
+                    finish_waiting()
+                    continue
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     if did_prefix_cache_lookup:
@@ -1603,7 +1648,8 @@ class Scheduler(SchedulerInterface):
                         ):
                             if padded_num_tokens > request_token_budget:
                                 # Prefer to not schedule than schedule un-padded.
-                                break
+                                finish_waiting()
+                                continue
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
 
@@ -1618,8 +1664,9 @@ class Scheduler(SchedulerInterface):
                         and not self.is_mm_encoder_only
                     ):
                         # If chunked_prefill is disabled,
-                        # we can stop the scheduling here.
-                        break
+                        # stop admitting waiting requests for this step.
+                        finish_waiting()
+                        continue
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
                     assert num_new_tokens > 0
@@ -1633,7 +1680,8 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
-                            break
+                            finish_waiting()
+                            continue
                         if (
                             pad_spec_decode
                             and num_new_tokens != 1 + self.num_spec_tokens
@@ -1760,7 +1808,8 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
-                    break
+                    finish_waiting()
+                    continue
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -1913,25 +1962,6 @@ class Scheduler(SchedulerInterface):
                         evictions,
                     )
 
-            # re-queue requests skipped in this pass ahead of older skipped items.
-            if step_skipped_kv_holding:
-                self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
-            for request in step_started_kv_loads:
-                self.kv_holding_waiting.add_request(request)
-            if step_skipped_waiting:
-                self.waiting.prepend_requests(step_skipped_waiting)
-            if step_skipped_async_kv:
-                self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
-
-            # DP prefill balancing: on a step that admitted prefills (release),
-            # record whether it was capacity-bound.
-            if not defer_prefills:
-                _, num_waiting = self.get_request_counts()
-                self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
-        if pending_chunks:
-            can_continue = schedule_remaining_chunks()
-            if not can_continue or preempted_reqs:
-                stopped_on_kv = True
         if not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
 
