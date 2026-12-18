@@ -1278,8 +1278,8 @@ class Scheduler(SchedulerInterface):
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
                 if not loads_only:
-                    # Requests holding KV blocks are always drained first, and are
-                    # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
+                    # Among waiting requests, KV holders go first. Only they
+                    # can be admitted under PAUSED_NEW (e.g. async KV loads).
                     request_queue = self.kv_holding_waiting
                     if not request_queue and self._pause_state == PauseState.UNPAUSED:
                         request_queue = self._next_waiting_queue(take_async_kv)
@@ -1319,12 +1319,11 @@ class Scheduler(SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
-                # The next running prefill chunk may go first. Requests holding
-                # KV blocks go ahead of the chunks regardless.
+                # The next running prefill chunk may go first even if the
+                # waiting request already holds KV blocks.
                 if (
                     pending_chunks
                     and not loads_only
-                    and request_queue is not self.kv_holding_waiting
                     and self.ordering.chunk_goes_first(pending_chunks[0], request)
                 ):
                     can_continue = schedule_next_chunk()
