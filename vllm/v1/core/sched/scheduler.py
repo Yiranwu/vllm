@@ -1350,30 +1350,15 @@ class Scheduler(SchedulerInterface):
                     return pending_chunks
                 return waiting_queue
 
-            while True:
-                # Paused streaming sessions still hold a model-runner slot.
-                num_running = len(self.running) + self.num_waiting_for_streaming_input
-                loads_only = (
-                    num_running >= self.max_num_active_reqs or token_budget <= 0
-                )
-                request_queue = select_next_queue(loads_only)
-                if request_queue is None:
-                    break
+            def schedule_waiting_request(
+                request_queue: RequestQueue, loads_only: bool
+            ) -> bool:
+                """Try the queue head. Return False to stop waiting admission."""
+                nonlocal token_budget, input_budget, drafts_needed
+                nonlocal encoder_compute_budget, num_scheduled_encoder_inputs
+                nonlocal num_async_kv_loads, take_async_kv, has_sync_kv_loads
+                nonlocal stopped_on_kv
 
-                if request_queue is pending_chunks:
-                    chunk = pending_chunks.pop_request()
-                    if chunk not in prefills:  # Already preempted.
-                        continue
-                    can_continue = schedule_prefill_chunk(chunk)
-                    if not can_continue or preempted_reqs:
-                        stopped_on_kv = True
-                        if allow_waiting:
-                            finish_waiting()
-                        if not can_continue:
-                            break
-                    continue
-
-                # Admit the selected waiting request.
                 request = request_queue.peek_request()
                 request_id = request.request_id
                 num_external_computed_tokens = 0
@@ -1433,7 +1418,7 @@ class Scheduler(SchedulerInterface):
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
                             skip_request(request_queue)
-                            continue
+                            return True
 
                         if self.prefix_replay_tokens and not (
                             ext_tokens
@@ -1544,10 +1529,10 @@ class Scheduler(SchedulerInterface):
                         and self.kv_cache_manager.defers_hit(new_computed_blocks)
                     ):
                         skip_request(request_queue)
-                        continue
+                        return True
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
-                        continue
+                        return True
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
                     if request.prefill_stats and request.num_preemptions <= 0:
@@ -1572,7 +1557,7 @@ class Scheduler(SchedulerInterface):
 
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
-                        continue
+                        return True
 
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
@@ -1597,10 +1582,9 @@ class Scheduler(SchedulerInterface):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
                     if request_queue is not self.async_kv_waiting:
-                        finish_waiting()
-                        continue
+                        return False
                     take_async_kv = False
-                    continue
+                    return True
 
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
@@ -1612,8 +1596,7 @@ class Scheduler(SchedulerInterface):
                 ):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
-                    finish_waiting()
-                    continue
+                    return False
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     if did_prefix_cache_lookup:
@@ -1648,8 +1631,7 @@ class Scheduler(SchedulerInterface):
                         ):
                             if padded_num_tokens > request_token_budget:
                                 # Prefer to not schedule than schedule un-padded.
-                                finish_waiting()
-                                continue
+                                return False
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
 
@@ -1665,8 +1647,7 @@ class Scheduler(SchedulerInterface):
                     ):
                         # If chunked_prefill is disabled,
                         # stop admitting waiting requests for this step.
-                        finish_waiting()
-                        continue
+                        return False
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
                     assert num_new_tokens > 0
@@ -1680,8 +1661,7 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
-                            finish_waiting()
-                            continue
+                            return False
                         if (
                             pad_spec_decode
                             and num_new_tokens != 1 + self.num_spec_tokens
@@ -1742,7 +1722,7 @@ class Scheduler(SchedulerInterface):
                             self.encoder_cache_manager.free(request)
                         # Requeue it so it does not stall the requests behind it.
                         skip_request(request_queue)
-                        continue
+                        return True
 
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
@@ -1808,8 +1788,7 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
-                    finish_waiting()
-                    continue
+                    return False
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -1893,7 +1872,7 @@ class Scheduler(SchedulerInterface):
                     self._reserve_parked(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                     skip_request(request_queue)
-                    continue
+                    return True
 
                 request = request_queue.pop_request()
                 self.deferred_waiting.discard(request)
@@ -1961,6 +1940,34 @@ class Scheduler(SchedulerInterface):
                         duplicate_encoder_inputs,
                         evictions,
                     )
+                return True
+
+            while True:
+                # Paused streaming sessions still hold a model-runner slot.
+                num_running = len(self.running) + self.num_waiting_for_streaming_input
+                loads_only = (
+                    num_running >= self.max_num_active_reqs or token_budget <= 0
+                )
+                request_queue = select_next_queue(loads_only)
+                if request_queue is None:
+                    break
+
+                if request_queue is pending_chunks:
+                    chunk = pending_chunks.pop_request()
+                    if chunk not in prefills:  # Already preempted.
+                        continue
+                    can_continue = schedule_prefill_chunk(chunk)
+                    if not can_continue or preempted_reqs:
+                        stopped_on_kv = True
+                        if allow_waiting:
+                            finish_waiting()
+                        if not can_continue:
+                            break
+                    continue
+
+                can_continue = schedule_waiting_request(request_queue, loads_only)
+                if not can_continue:
+                    finish_waiting()
 
         if not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
