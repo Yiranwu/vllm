@@ -1192,7 +1192,8 @@ class Scheduler(SchedulerInterface):
         def schedule_remaining_chunks() -> bool:
             """Schedule the pending prefill chunks while the budget lasts."""
             while pending_chunks and token_budget > 0 and input_budget > draft_slots:
-                if not schedule_next_chunk():
+                can_continue = schedule_next_chunk()
+                if not can_continue:
                     return False
             return True
 
@@ -1326,7 +1327,8 @@ class Scheduler(SchedulerInterface):
                     and request_queue is not self.kv_holding_waiting
                     and self.ordering.chunk_goes_first(pending_chunks[0], request)
                 ):
-                    if not schedule_next_chunk() or preempted_reqs:
+                    can_continue = schedule_next_chunk()
+                    if not can_continue or preempted_reqs:
                         stopped_on_kv = True
                         break
                     # The chunk took budget: see what is left for this request.
@@ -1927,8 +1929,10 @@ class Scheduler(SchedulerInterface):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
-        if pending_chunks and (not schedule_remaining_chunks() or preempted_reqs):
-            stopped_on_kv = True
+        if pending_chunks:
+            can_continue = schedule_remaining_chunks()
+            if not can_continue or preempted_reqs:
+                stopped_on_kv = True
         if not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
 
