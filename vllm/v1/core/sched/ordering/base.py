@@ -9,6 +9,7 @@ from vllm.v1.request import Request
 if TYPE_CHECKING:
     from vllm.config import SchedulerConfig
     from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,7 @@ class OrderingContext:
 
     scheduler_config: "SchedulerConfig"
     kv_cache_manager: "KVCacheManager"
+    prefill_estimator: "WaitingPrefillEstimator"
     enable_prefix_caching: bool
 
 

@@ -2682,6 +2682,26 @@ def test_priority_running_prefill_continues_when_no_request_slot_is_free():
     assert scheduler.running == [low]
 
 
+def test_prefill_estimator_counts_connector_hit_once_looked_up():
+    """With a KV connector, what a waiting request has left to prefill is
+    known only once the scheduler has looked its hit up."""
+    scheduler = create_scheduler(
+        use_kv_connector=mock_kv(matched_tokens=64, is_async=False),
+        num_blocks=11,
+        block_size=16,
+    )
+    estimator = scheduler.prefill_estimator
+    # Too long for the KV cache, so the request is looked up and stays queued.
+    (request,) = create_requests(1, num_tokens=200)
+    scheduler.add_request(request)
+    assert estimator.awaits_lookup(request)
+    assert estimator.num_prefill_tokens(request) == 200
+
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert not estimator.awaits_lookup(request)
+    assert estimator.num_prefill_tokens(request) == 136
+
+
 def test_prefill_progress_reports_nothing_when_disabled():
     """A scheduler created with reporting off emits no progress."""
     scheduler = create_scheduler(max_num_batched_tokens=16, max_model_len=256)
