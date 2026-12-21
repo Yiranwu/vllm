@@ -6403,6 +6403,34 @@ def test_priority_scheduling_aging_next_waiting_queue():
     )
 
 
+@pytest.mark.parametrize(
+    "arrival, order", [(5.0, ["new", "low"]), (20.0, ["low", "new"])]
+)
+def test_priority_aging_orders_running_prefill_with_waiting_request(arrival, order):
+    """Aging also decides between a running prefill and a waiting request of
+    higher priority: the prefill keeps the token budget once it has aged past
+    the newer request."""
+    scheduler = create_scheduler_with_priority(
+        priority_aging_time=2.0,
+        max_num_batched_tokens=48,
+        long_prefill_token_threshold=32,
+        max_model_len=1024,
+    )
+    # `low` ranks as arrival 0.0 + 2.0 * priority 5 = 10.0, `new` as its arrival.
+    low, new = create_requests_with_priority(
+        num_requests=2,
+        priorities=[5, 0],
+        arrival_times=[0.0, arrival],
+        num_tokens=200,
+        req_ids=["low", "new"],
+    )
+    scheduler.add_request(low)
+    assert _step(scheduler) == {"low": 48}
+    scheduler.add_request(new)
+
+    assert list(_step(scheduler).items()) == list(zip(order, (32, 16)))
+
+
 def test_schedule_skip_tokenizer_init():
     scheduler = create_scheduler(skip_tokenizer_init=True)
     requests = create_requests(num_requests=5)
