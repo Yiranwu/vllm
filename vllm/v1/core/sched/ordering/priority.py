@@ -7,8 +7,9 @@ from vllm.v1.request import Request
 
 
 class PriorityOrdering(Ordering):  # unref: ignore[unused-class]
-    """Smaller `priority` first, earlier arrival breaking ties. Preempts the
-    running request that would be admitted last.
+    """Smaller `priority` first, earlier arrival breaking ties, among waiting
+    requests and running prefill chunks alike. Preempts the running request
+    that would be admitted last.
 
     With `--priority-aging-time` A, a request gains one priority level per A
     seconds since it arrived. The current time cancels out between any two

@@ -19,11 +19,10 @@ import itertools
 import math
 import time
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.logger import init_logger
-from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -58,7 +57,8 @@ class _RankRow(NamedTuple):
     # Prefill tokens that finished step ran, full prefix hits excluded.
     done_tokens: float
     # 1 if the rank has prefill to run (an in-flight prefill, or one of its
-    # first `_MAX_QUEUE_SCAN` waiting requests can start), else 0.
+    # first `_MAX_QUEUE_SCAN` waiting requests can start), else 0. Full prefix
+    # hits alone don't count.
     work: float
     # Prefill tokens the rank would run next step if released; 0 with `work`
     # set means it has prefill but no room to run it.
@@ -552,10 +552,7 @@ class PrefillHold:
             done_tokens = float(self._done_tokens)
             self._done_tokens = None
 
-        # HiSparse also tracks async KV loads parked in kv_holding_waiting.
-        chunks = [
-            r for r in sched._inflight_prefills if r.status == RequestStatus.RUNNING
-        ]
+        chunks = sched._prefill_reservations
         num_running, num_waiting = sched.get_request_counts()
         decodes = float(max(0, len(sched.running) - len(chunks)))
         if not chunks and next(self._startable_waiting(), None) is None:
@@ -568,18 +565,24 @@ class PrefillHold:
         # Per-request prefill token cap for the next step (0 = uncapped).
         cap = sched._effective_long_prefill_threshold(num_running + num_waiting)
         x = queued = 0
+        work = 0.0
         for remaining in self._prefill_queue(chunks):
+            work = 1.0
+            if remaining is None:
+                break
             if x < budget:
                 step_cap = min(remaining, cap) if cap > 0 else remaining
                 x += min(step_cap, budget - x)
             queued += 1
         return _RankRow(
-            done, period, done_tokens, 1.0, float(x), decodes, float(queued)
+            done, period, done_tokens, work, float(x), decodes, float(queued)
         )
 
-    def _prefill_queue(self, chunks: list["Request"]) -> Iterator[int]:
-        """Yield queued requests' tokens left to prefill in admission order."""
-        for req in sorted(chunks, key=lambda r: r.arrival_time):
+    def _prefill_queue(self, chunks: Iterable["Request"]) -> Iterator[int | None]:
+        """Yield the tokens each queued request has left to prefill: the
+        running prefills in any order, then the waiting requests in admission
+        order, then `None` if slots or KV blocks run out."""
+        for req in chunks:
             remaining = req.num_tokens - req.num_computed_tokens
             if remaining > 0:
                 yield remaining
@@ -587,7 +590,7 @@ class PrefillHold:
         num_prefill_tokens = sched.prefill_estimator.num_prefill_tokens
         # Free KV blocks if the last release stopped for lack of them.
         free = (
-            sched.kv_cache_manager.block_pool.get_num_free_blocks()
+            sched.kv_cache_manager.get_num_free_blocks()
             - sched._inflight_prefill_reserved_blocks()
             if sched.prefill_kv_stopped
             else None
@@ -595,20 +598,21 @@ class PrefillHold:
         # Sessions waiting for their next streaming input keep their slots.
         slots = sched.max_num_active_reqs - sched.num_waiting_for_streaming_input
         slots -= len(sched.running)
-        if slots <= 0:
-            return
         for req in self._startable_waiting():
+            if slots <= 0:
+                break
             slots -= 1
-            if slots < 0:
-                return
             remaining = num_prefill_tokens(req)
             if free is not None:
                 free -= self._num_blocks_to_admit(req, req.num_tokens - remaining)
                 if free < 0:
-                    return
+                    break
             # Full prefix hits leave 1 token, which the scheduler never defers.
             if remaining > 1:
                 yield remaining
+        else:
+            return
+        yield None
 
     def _startable_waiting(self) -> Iterator["Request"]:
         """Those of the first `_MAX_QUEUE_SCAN` waiting requests that can start

@@ -88,7 +88,7 @@ The code can be found in [vllm/v1/engine/core.py](../../vllm/v1/engine/core.py) 
 
 Each GPU is managed by a dedicated worker process. The worker process loads model weights, executes forward passes, and manages GPU memory. Workers communicate with the engine core process that owns them.
 
-There is **1 worker process per GPU**. The total number of GPU worker processes equals `tensor_parallel_size x pipeline_parallel_size` per engine core.
+There is **1 worker process per GPU**. Each engine core manages `PP × PCP × TP` GPU workers, where PP, PCP, and TP denote the pipeline parallel, prefill context parallel, and tensor parallel sizes.
 
 The code can be found in [vllm/v1/executor/multiproc_executor.py](../../vllm/v1/executor/multiproc_executor.py) and [vllm/v1/worker/gpu_worker.py](../../vllm/v1/worker/gpu_worker.py).
 
@@ -102,13 +102,13 @@ The code can be found in [vllm/v1/engine/coordinator.py](../../vllm/v1/engine/co
 
 ### Process Count Summary
 
-For a deployment with `N` GPUs, `TP` tensor parallel size, `DP` data parallel size, and `A` API server count:
+The table shows the process counts for a deployment with `N` GPUs, `DP` data parallel replicas, and `A` API servers.
 
 | Process Type | Count | Notes |
 | - | - | - |
 | API Server | `A` (default `DP`) | Handles HTTP requests and input processing |
 | Engine Core | `DP` (default 1) | Scheduler and KV cache management |
-| GPU Worker | `N` (= `DP x PP x TP`) | One per GPU, executes model forward passes |
+| GPU Worker | `N` (= `DP × PP × PCP × TP`) | One per GPU, executes model forward passes |
 | DP Coordinator | 1 if `DP > 1`, else 0 | Load balancing across DP ranks |
 | **Total** | **`A + DP + N` (+ 1 if DP > 1)** | |
 
@@ -116,17 +116,13 @@ For example, a typical single-node deployment with 4 GPUs (`vllm serve -tp=4`) h
 
 - 1 API server + 1 engine core + 4 GPU workers = **6 processes**
 
-<figure markdown="1">
 ![V1 Process Architecture - TP=4](../assets/design/arch_overview/v1_process_architecture_tp4.png)
-</figure>
 
 A data parallel deployment with 8 GPUs (`vllm serve -tp=2 -dp=4`) has:
 
 - 4 API servers + 4 engine cores + 8 GPU workers + 1 DP coordinator = **17 processes**
 
-<figure markdown="1">
 ![V1 Process Architecture - TP=2, DP=4](../assets/design/arch_overview/v1_process_architecture_tp2_dp4.png)
-</figure>
 
 For CPU resource sizing recommendations, see
 [CPU Resources for GPU Deployments](../configuration/optimization.md#cpu-resources-for-gpu-deployments).
@@ -147,14 +143,22 @@ single loop handles chunked prefill, prefix caching and speculative decoding.
 
 Two policies are supported via `--scheduling-policy`:
 
-- **FCFS** (default): requests are scheduled first-come, first-served. When
-    the KV cache is exhausted, the last-admitted running request is preempted.
-- **Priority**: requests carry an integer `priority` field (smaller values are
-    scheduled first, breaking ties by arrival time). When `--priority-aging-time`
-    is set, waiting requests age by 1 priority unit per configured interval so
-    lower-priority requests cannot starve under continuous high-priority load.
-    When the KV cache is exhausted, the running request with the lowest
-    effective priority is preempted.
+- **FCFS** (default): requests are scheduled first-come, first-served.
+    Running requests that are still prefilling take the token budget ahead of
+    waiting requests. When the KV cache is exhausted, the last-admitted
+    running request is preempted.
+- **Priority**: requests carry an integer `priority` field and are scheduled
+    by `(priority, arrival_time)`. After the running decodes, waiting requests
+    and running requests that are still prefilling take the rest of the token
+    budget in that one order: a waiting request goes ahead of the next chunk
+    of a lower-priority prefill, provided a request slot and KV cache blocks
+    are free for it, and running prefills continue in priority order rather
+    than in the order they started. When `--priority-aging-time` is set, a
+    request gains 1 priority level per configured interval since it arrived,
+    so lower-priority requests cannot starve under continuous high-priority
+    load; this effective priority decides the order above and the request
+    preempted. When the KV cache is exhausted, the running request with the
+    lowest effective priority (then latest arrival time) is preempted.
 
 ### Preemption
 
