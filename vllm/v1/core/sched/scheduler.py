@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import enum
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
@@ -99,6 +100,18 @@ logger = init_logger(__name__)
 
 # Reports per prefill; the spacing is fixed by the work left at the first one.
 PREFILL_PROGRESS_UPDATES_PER_REQUEST = 32
+
+
+class ScheduleResult(enum.Enum):
+    """What came of trying to schedule one request in a step."""
+
+    SCHEDULED = enum.auto()
+    # It gets no tokens in this step; the requests after it may.
+    SKIPPED = enum.auto()
+    # It preempted itself, which freed its blocks for the requests after it.
+    PREEMPTED = enum.auto()
+    # It cannot be scheduled, and the requests after it are not to be tried.
+    STOP = enum.auto()
 
 
 class Scheduler(SchedulerInterface):
@@ -529,16 +542,14 @@ class Scheduler(SchedulerInterface):
         self._pause_state: PauseState = PauseState.UNPAUSED
 
         # Running requests still prefilling, in the order of the scheduling
-        # policy. A step takes the chunks it tries off the queue, and puts
-        # those still prefilling back once it has recorded their progress.
+        # policy, except those that `_prefills_in_place`. A step takes the
+        # chunks it tries off the queue, and puts those still prefilling back
+        # once it has recorded their progress.
         self.running_prefills = self.ordering.create_queue()
-        # The same requests as holders of a KV block reservation, which they
-        # keep while a step has them off the queue. Also holds the requests a
-        # step admits, which join the queue at its end.
+        # All the running requests still prefilling, as holders of a KV block
+        # reservation, which they keep while a step has them off the queue. Also
+        # holds the requests a step admits, which join the queue at its end.
         self._prefill_reservations: set[Request] = set()
-        # Prefill chunks at a multimodal item that cannot be split, which the
-        # budget reached but did not fit, in the last step that scheduled prefills.
-        self._starved_prefills: set[Request] = set()
         # Remaining-block reservations of in-flight prefills gate async loads.
         # Parked async KV loads can number thousands, so theirs are cached until
         # they are scheduled; prefill chunks are few and summed on demand, as
@@ -874,7 +885,7 @@ class Scheduler(SchedulerInterface):
             hold.hold
             if hold is not None
             else throttle_prefills and not self.prefill_capacity_bound
-        ) and len(self.running) > len(self.running_prefills)
+        ) and len(self.running) > len(self._prefill_reservations)
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -895,28 +906,26 @@ class Scheduler(SchedulerInterface):
                 request, request.num_computed_tokens, num_new_tokens
             )
 
-        def schedule_running_request(
-            request: Request, max_new_tokens: int | None = None
-        ) -> bool:
-            """Schedule a running request. Returns False to stop scheduling the
-            running requests in this step."""
+        def schedule_running_request(request: Request) -> ScheduleResult:
+            """Try to schedule a running request, preempting others for KV
+            blocks if needed."""
             nonlocal token_budget, input_budget, encoder_compute_budget
             nonlocal prefill_scheduled, req_index
             if self._needs_no_more_steps(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
                 # the in-flight steps reach request.max_tokens. We don't schedule
                 # partial draft tokens since this prevents uniform decode optimizations.
-                return True
+                return ScheduleResult.SKIPPED
 
             if self.current_step < request.next_decode_eligible_step:
                 # PP+async: enforce `pp_size` steps between same-req decodes
                 # to match worker-side sampled-tokens broadcast slot ring cadence.
-                return True
+                return ScheduleResult.SKIPPED
 
             if self._ec_transfer_pending(
                 request, request.num_computed_tokens - request.num_output_placeholders
             ):
-                return True
+                return ScheduleResult.SKIPPED
 
             num_new_tokens = (
                 request.num_tokens_with_spec
@@ -925,8 +934,6 @@ class Scheduler(SchedulerInterface):
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
-            if max_new_tokens is not None:
-                num_new_tokens = min(num_new_tokens, max_new_tokens)
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -1001,7 +1008,7 @@ class Scheduler(SchedulerInterface):
                 # NOTE(woosuk): Here, by going on to the next request instead
                 # of stopping, we do not strictly follow the FCFS scheduling
                 # policy and allow the lower-priority requests to be scheduled.
-                return True
+                return ScheduleResult.SKIPPED
 
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
@@ -1103,12 +1110,11 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
-                if request.status == RequestStatus.RUNNING:
-                    for input_id in new_cache_hits or ():
-                        self.encoder_cache_manager.free_encoder_input(request, input_id)
-                # A request that preempted itself freed its blocks, so the
-                # other running requests may still fit.
-                return request.status == RequestStatus.PREEMPTED
+                if request.status == RequestStatus.PREEMPTED:
+                    return ScheduleResult.PREEMPTED
+                for input_id in new_cache_hits or ():
+                    self.encoder_cache_manager.free_encoder_input(request, input_id)
+                return ScheduleResult.STOP
 
             # Schedule the request.
             scheduled_running_reqs.append(request)
@@ -1156,10 +1162,10 @@ class Scheduler(SchedulerInterface):
                 )
                 if evictions:
                     running_encoder_evictions[request_id] = evictions
-            return True
+            return ScheduleResult.SCHEDULED
 
-        # First, schedule the RUNNING requests: the decodes, then the prefill
-        # chunks with the budget the decodes leave.
+        # First, schedule the RUNNING requests: the decodes (and the prefills
+        # that go in place), then the other prefill chunks with the budget left.
         running_prefills = self.running_prefills
         # DP prefill balancing: a deferred step runs decodes only; the prefill
         # chunks wait for a cadence-aligned step.
@@ -1172,57 +1178,25 @@ class Scheduler(SchedulerInterface):
         processed_prefills: list[Request] = []
         new_prefills: list[Request] = []
 
-        def schedule_prefill_chunk(request: Request) -> bool:
-            if not schedule_running_request(request):
-                return False
-            if (
-                request.request_id not in num_scheduled_tokens
-                and request.status == RequestStatus.RUNNING
-                and self._unsplittable_prefill_tokens(request)
-            ):
-                self._starved_prefills.add(request)
-            return True
-
-        # A chunk at a multimodal item that cannot be split cannot shrink to
-        # the budget it is left, and could wait behind the decodes forever. In
-        # the step after it got nothing it goes before them, for the item only.
-        starved: list[Request] = []
-        if self._starved_prefills and not defer_prefills:
-            starved_prefills, self._starved_prefills = self._starved_prefills, set()
-            starved = [r for r in running_prefills if r in starved_prefills]
-            # They are not tried again with the other chunks.
-            running_prefills.remove_requests(starved)
-            for request in starved:
-                if request.status != RequestStatus.RUNNING:
-                    # Preempted for a chunk before it.
-                    continue
-                unsplittable = self._unsplittable_prefill_tokens(request)
-                if unsplittable and not schedule_running_request(request, unsplittable):
-                    break
-                # Other limits can need a longer chunk.
-                if (
-                    request.request_id not in num_scheduled_tokens
-                    and request.status == RequestStatus.RUNNING
-                    and not schedule_prefill_chunk(request)
-                ):
-                    break
         while req_index < len(self.running) and token_budget > 0:
             if input_budget <= draft_slots:
                 break
             request = self.running[req_index]
-            if request.is_prefill_chunk:
+            if request.is_prefill_chunk and (
+                defer_prefills or not self._prefills_in_place(request)
+            ):
                 req_index += 1
-            elif not schedule_running_request(request):
+                continue
+            result = schedule_running_request(request)
+            if result is ScheduleResult.STOP:
                 schedule_prefills = False
                 break
-            elif request.status == RequestStatus.RUNNING:
-                # Otherwise it preempted itself, and `req_index` already points
-                # at the next request.
+            # Preempting itself left `req_index` pointing at the next request.
+            if result is not ScheduleResult.PREEMPTED:
                 req_index += 1
 
-        # Next, the running prefill chunks and the WAITING requests take the
-        # budget the decodes leave, in the order of the scheduling policy.
-        chunks_first = self.ordering.running_prefills_first
+        # State and helpers for scheduling the WAITING requests, used by the
+        # loop after them.
 
         def chunk_ready() -> bool:
             """Whether a running prefill chunk can still be scheduled. A chunk
@@ -1244,13 +1218,12 @@ class Scheduler(SchedulerInterface):
                 and request.lora_request.lora_int_id not in scheduled_loras
             )
 
-        # Whether the waiting requests are being scheduled: None until the
-        # step first looks for one, False once it can schedule no more.
-        waiting_open: bool | None = None
+        # Whether the step is admitting waiting requests: None until it first
+        # looks for one, False once it can admit no more.
+        admission_open: bool | None = None
         # Cleared by a chunk that found the KV cache exhausted, if the policy
         # lets waiting requests go before chunks.
         admit_waiting = True
-        loads_only = False
         stopped_on_kv = False
         capacity_bound: bool | None = None
         step_skipped_waiting: deque[Request] = deque()
@@ -1279,33 +1252,40 @@ class Scheduler(SchedulerInterface):
         # Cleared once self.async_kv_waiting's head can't start a load.
         take_async_kv = True
 
-        def schedule_waiting_request(
-            request_queue: RequestQueue, loads_only: bool
-        ) -> bool:
-            """Try to schedule the head of a waiting queue. Returns False to
-            stop scheduling the waiting requests in this step."""
+        def only_loads_fit() -> bool:
+            """Whether no running slot or token budget is left, so that waiting
+            requests can only start async KV loads, which take neither until
+            their KV has arrived."""
+            # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
+            # in `running` but still hold a model-runner request slot.
+            num_running = len(self.running) + self.num_waiting_for_streaming_input
+            return num_running >= self.max_num_active_reqs or token_budget <= 0
+
+        def schedule_waiting_request(request_queue: RequestQueue) -> ScheduleResult:
+            """Try to schedule the head of a waiting queue."""
             nonlocal encoder_compute_budget, stopped_on_kv, waiting_given_blocks
             nonlocal num_async_kv_loads, take_async_kv, has_sync_kv_loads
+            loads_only = only_loads_fit()
             request = request_queue.peek_request()
             request_id = request.request_id
 
             ready_to_schedule = self._handle_blocked_waiting_request(request)
             if not ready_to_schedule:
                 skip_request(request_queue)
-                return True
+                return ScheduleResult.SKIPPED
 
             if request.num_stale_output_tokens and not request.drop_stale_output:
                 # Deliverable stale output still in flight: resuming now
                 # could resample a position that output later delivers.
                 # It drains within the pipeline depth.
                 skip_request(request_queue)
-                return True
+                return ScheduleResult.SKIPPED
 
             # Check that adding the request still respects the max_loras constraint.
             if self.lora_config and waiting_lora_blocked(request):
                 # Scheduling would exceed max_loras, skip.
                 skip_request(request_queue)
-                return True
+                return ScheduleResult.SKIPPED
 
             num_external_computed_tokens = 0
             load_kv_async = False
@@ -1362,7 +1342,7 @@ class Scheduler(SchedulerInterface):
                         # the KVConnector couldn't determine
                         # the number of matched tokens.
                         skip_request(request_queue)
-                        return True
+                        return ScheduleResult.SKIPPED
 
                     if self.prefix_replay_tokens and not (
                         ext_tokens
@@ -1466,10 +1446,10 @@ class Scheduler(SchedulerInterface):
                     and self.kv_cache_manager.defers_hit(new_computed_blocks)
                 ):
                     skip_request(request_queue)
-                    return True
+                    return ScheduleResult.SKIPPED
                 if self._ec_transfer_pending(request, effective_computed_tokens):
                     skip_request(request_queue)
-                    return True
+                    return ScheduleResult.SKIPPED
 
                 # Track first scheduled prefill, not post-preemption repeat prefills
                 if request.prefill_stats and request.num_preemptions <= 0:
@@ -1494,7 +1474,7 @@ class Scheduler(SchedulerInterface):
 
                 if self._ec_transfer_pending(request, effective_computed_tokens):
                     skip_request(request_queue)
-                    return True
+                    return ScheduleResult.SKIPPED
 
             encoder_inputs_to_schedule = None
             external_load_encoder_input = []
@@ -1519,9 +1499,9 @@ class Scheduler(SchedulerInterface):
                 # Past an async KV load limit, or needs a running slot while none
                 # is free. It waits at the head of its queue; others may admit.
                 if request_queue is not self.async_kv_waiting:
-                    return False
+                    return ScheduleResult.STOP
                 take_async_kv = False
-                return True
+                return ScheduleResult.SKIPPED
 
             if load_kv_async:
                 # KVTransfer: loading remote KV, do not allocate for new work.
@@ -1530,7 +1510,7 @@ class Scheduler(SchedulerInterface):
             elif defer_prefills and effective_computed_tokens < request.num_tokens - 1:
                 # DP prefill balancing: defer this step's local prefill
                 # compute to a cadence-aligned step.
-                return False
+                return ScheduleResult.STOP
             else:
                 request_token_budget = min(token_budget, input_budget - draft_slots)
                 if did_prefix_cache_lookup:
@@ -1565,7 +1545,7 @@ class Scheduler(SchedulerInterface):
                     ):
                         if padded_num_tokens > request_token_budget:
                             # Prefer to not schedule than schedule un-padded.
-                            return False
+                            return ScheduleResult.STOP
                         num_new_tokens = padded_num_tokens
                         pad_spec_decode = True
 
@@ -1581,7 +1561,7 @@ class Scheduler(SchedulerInterface):
                 ):
                     # If chunked_prefill is disabled,
                     # we can stop the scheduling here.
-                    return False
+                    return ScheduleResult.STOP
 
                 num_new_tokens = min(num_new_tokens, request_token_budget)
                 assert num_new_tokens > 0
@@ -1595,7 +1575,7 @@ class Scheduler(SchedulerInterface):
                         num_external_computed_tokens,
                     )
                     if num_new_tokens == 0:
-                        return False
+                        return ScheduleResult.STOP
                     if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
                         # Alignment clipped the placeholder rows. The split
                         # aligns prefill chunks, but the padded tail rows are
@@ -1653,7 +1633,7 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.free(request)
                     # Requeue it so it does not stall the requests behind it.
                     skip_request(request_queue)
-                    return True
+                    return ScheduleResult.SKIPPED
 
             # During async KV load, no forward pass is run yet.
             # Allocate speculative lookahead slots later to avoid
@@ -1719,7 +1699,7 @@ class Scheduler(SchedulerInterface):
                 if request.has_encoder_inputs and not self.is_encoder_decoder:
                     self.encoder_cache_manager.free(request)
                 stopped_on_kv = True
-                return False
+                return ScheduleResult.STOP
             waiting_given_blocks = True
 
             # KVTransfer: the connector uses this info to determine
@@ -1804,7 +1784,7 @@ class Scheduler(SchedulerInterface):
                 self._reserve_parked(request)
                 self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                 skip_request(request_queue)
-                return True
+                return ScheduleResult.SKIPPED
 
             request = request_queue.pop_request()
             self.deferred_waiting.discard(request)
@@ -1840,10 +1820,8 @@ class Scheduler(SchedulerInterface):
                 scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
             # Track requests still prefilling after this chunk. A promoted load
             # also stays tracked until _update_after_schedule drops it.
-            if (
-                self._unreserve_parked(request)
-                or num_computed_tokens + num_new_tokens < request.num_tokens
-            ):
+            was_parked = self._unreserve_parked(request)
+            if was_parked or num_computed_tokens + num_new_tokens < request.num_tokens:
                 self._prefill_reservations.add(request)
                 new_prefills.append(request)
             # Encoder-related.
@@ -1865,10 +1843,12 @@ class Scheduler(SchedulerInterface):
                     duplicate_encoder_inputs,
                     evictions,
                 )
-            return True
+            return ScheduleResult.SCHEDULED
 
-        def open_waiting() -> None:
-            nonlocal waiting_open
+        def begin_admission() -> None:
+            """Decide whether this step admits waiting requests, and prepare
+            their queues if it does."""
+            nonlocal admission_open
             # Record the LoRAs of all running requests, including those not
             # scheduled in this step, which can join a later batch.
             if self.lora_config:
@@ -1880,13 +1860,13 @@ class Scheduler(SchedulerInterface):
                 assert len(scheduled_loras) <= self.lora_config.max_loras
                 if self.ec_connector is not None:
                     self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
-            waiting_open = (
+            admission_open = (
                 admit_waiting
                 and not preempted_reqs
                 and self._pause_state != PauseState.PAUSED_ALL
             )
             if (
-                waiting_open
+                admission_open
                 and self.ordering.refreshes_queues
                 and not defer_prefills
                 and token_budget > 0
@@ -1897,9 +1877,11 @@ class Scheduler(SchedulerInterface):
                     self.waiting, self.async_kv_waiting, self.kv_holding_waiting
                 )
 
-        def finish_waiting() -> None:
-            nonlocal waiting_open, capacity_bound
-            waiting_open = False
+        def end_admission() -> None:
+            """Admit no more waiting requests in this step, and put those it
+            skipped back on their queues."""
+            nonlocal admission_open, capacity_bound
+            admission_open = False
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
@@ -1917,19 +1899,14 @@ class Scheduler(SchedulerInterface):
                 capacity_bound = num_waiting > len(self.deferred_waiting)
 
         def next_waiting_queue() -> RequestQueue | None:
-            """The waiting queue whose head is tried next, setting `loads_only`
-            for it. None once the step can schedule no more waiting requests."""
-            nonlocal loads_only
-            if waiting_open is None:
-                open_waiting()
-            if not waiting_open:
+            """The waiting queue whose head is tried next. None once the step can
+            schedule no more waiting requests."""
+            if admission_open is None:
+                begin_admission()
+            if not admission_open:
                 return None
-            # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
-            # in `running` but still hold a model-runner request slot.
-            num_running = len(self.running) + self.num_waiting_for_streaming_input
-            loads_only = num_running >= self.max_num_active_reqs or token_budget <= 0
             request_queue = None
-            if not loads_only:
+            if not only_loads_fit():
                 if input_budget > draft_slots:
                     # Requests holding KV blocks are always drained first, and are
                     # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
@@ -1941,51 +1918,59 @@ class Scheduler(SchedulerInterface):
                 and self.scheduler_config.max_num_inflight_kv_loads
                 and self._pause_state == PauseState.UNPAUSED
             ):
-                # No running slot or token budget left: start async KV loads
-                # only, which take neither until their KV has arrived.
                 request_queue = self.async_kv_waiting
             if not request_queue:
-                finish_waiting()
+                end_admission()
                 return None
             return request_queue
 
-        while True:
-            chunk = chunk_ready()
-            request_queue = None
-            if not (chunk and (chunks_first or waiting_open is False)):
-                request_queue = next_waiting_queue()
-            if request_queue is None:
-                if not chunk:
-                    break
-            elif not chunk or not (
-                # With no running slot free, the waiting requests can only
-                # start async KV loads, which a chunk does not wait for.
-                loads_only
-                # A waiting request that cannot start yet is skipped, so that
-                # the chunk is compared with the one admitted next.
-                or (
-                    self._can_start_waiting(
-                        waiting_head := request_queue.peek_request()
-                    )
-                    and self.ordering.chunk_goes_first(
-                        running_prefills.peek_request(), waiting_head
-                    )
-                )
-            ):
-                if not schedule_waiting_request(request_queue, loads_only):
-                    finish_waiting()
-                continue
+        # Next, the running prefill chunks and the WAITING requests take the
+        # budget the decodes leave, in the order of the scheduling policy.
+        chunks_first = self.ordering.running_prefills_first
 
-            request = running_prefills.pop_request()
-            processed_prefills.append(request)
-            if not schedule_prefill_chunk(request):
-                schedule_prefills = False
-                if not chunks_first:
-                    # Out of KV blocks for a running request: admit no more.
-                    stopped_on_kv = True
-                    admit_waiting = False
-            if waiting_open and (preempted_reqs or not admit_waiting):
-                finish_waiting()
+        def next_queue() -> RequestQueue | None:
+            """The queue whose head is tried next: `running_prefills` or a waiting
+            queue. None once the step can schedule no more requests."""
+            has_chunk = chunk_ready()
+            if has_chunk and chunks_first:
+                return running_prefills
+            waiting_queue = next_waiting_queue()
+            if not has_chunk:
+                return waiting_queue
+            if waiting_queue is None or only_loads_fit():
+                # A chunk does not wait for async KV loads to start.
+                return running_prefills
+            waiting_head = waiting_queue.peek_request()
+            if not self._can_start_waiting(waiting_head):
+                # It is skipped, so that the chunk is compared with the request
+                # admitted next.
+                return waiting_queue
+            if self.ordering.chunk_goes_first(
+                running_prefills.peek_request(), waiting_head
+            ):
+                return running_prefills
+            return waiting_queue
+
+        while True:
+            queue = next_queue()
+            if queue is None:
+                break
+            if queue is running_prefills:
+                request = running_prefills.pop_request()
+                processed_prefills.append(request)
+                result = schedule_running_request(request)
+                if result is ScheduleResult.STOP:
+                    schedule_prefills = False
+                    if not chunks_first:
+                        # Out of KV blocks for a running request: admit no more.
+                        stopped_on_kv = True
+                        admit_waiting = False
+                if admission_open and (preempted_reqs or not admit_waiting):
+                    end_admission()
+            else:
+                result = schedule_waiting_request(queue)
+                if result is ScheduleResult.STOP:
+                    end_admission()
 
         if not defer_prefills:
             if capacity_bound is not None and not preempted_reqs:
@@ -2177,10 +2162,8 @@ class Scheduler(SchedulerInterface):
             hold.on_scheduled(scheduler_output, self.requests)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
-        if processed_prefills or new_prefills or starved:
-            self._requeue_running_prefills(
-                processed_prefills, new_prefills, rebuild=bool(starved)
-            )
+        if processed_prefills or new_prefills:
+            self._requeue_running_prefills(processed_prefills, new_prefills)
         if (
             self.skip_idle_steps
             and not total_num_scheduled_tokens
@@ -2272,7 +2255,7 @@ class Scheduler(SchedulerInterface):
             self.running_prefills.remove_requests((request,))
 
     def _requeue_running_prefills(
-        self, processed: list[Request], admitted: list[Request], rebuild: bool
+        self, processed: list[Request], admitted: list[Request]
     ) -> None:
         """Put the requests still prefilling after a step on `running_prefills`:
         the chunks the step took off it go back ahead of those it left, in the
@@ -2281,17 +2264,9 @@ class Scheduler(SchedulerInterface):
         Args:
             processed: The chunks the step took off the queue.
             admitted: The requests the step admitted with prefill left.
-            rebuild: Whether the step took chunks from the middle of the
-                queue. It is then rebuilt in the order of `self.running`.
 
         """
         queue = self.running_prefills
-        if rebuild:
-            queue.remove_requests(list(queue))
-            for request in self.running:
-                if request.is_prefill_chunk:
-                    queue.add_request(request)
-            return
 
         def still_prefilling(request: Request) -> bool:
             return request.status == RequestStatus.RUNNING and request.is_prefill_chunk
@@ -2300,7 +2275,7 @@ class Scheduler(SchedulerInterface):
             reversed([request for request in processed if still_prefilling(request)])
         )
         for request in admitted:
-            if still_prefilling(request):
+            if still_prefilling(request) and not self._prefills_in_place(request):
                 queue.add_request(request)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
@@ -2333,7 +2308,8 @@ class Scheduler(SchedulerInterface):
                 # A running request with prompt tokens left again. The step
                 # scheduled it with the decodes, so it was not on the queue.
                 self._prefill_reservations.add(request)
-                self.running_prefills.add_request(request)
+                if not self._prefills_in_place(request):
+                    self.running_prefills.add_request(request)
             # Safe before the step runs: a freed entry stays in the worker's
             # cache until a later step evicts it, and the worker runs steps
             # in order.
@@ -3748,34 +3724,16 @@ class Scheduler(SchedulerInterface):
             if self.ec_connector is not None:
                 self.ec_connector.on_new_request(request)
 
-    def _unsplittable_prefill_tokens(self, request: Request) -> int:
-        """The tokens the request's next chunk needs to cover the multimodal
-        items it resumes at when they cannot be split, or 0 if it resumes
-        outside one."""
-        if (
-            not self.scheduler_config.disable_chunked_mm_input
-            or not request.has_encoder_inputs
-            or self.is_encoder_decoder
-        ):
-            return 0
-        lookahead = self.num_prefill_lookahead
-        start = end = request.num_computed_tokens
-        window_end = start + 1 + lookahead
-        while True:
-            # As in `_try_schedule_encoder_inputs`, an item within the prefill
-            # lookahead of the chunk's end must fit too.
-            lo, hi = get_mm_features_in_window(request.mm_features, start, window_end)
-            if lo == hi:
-                break
-            mm_position = request.mm_features[hi - 1].mm_position
-            if mm_position.offset + mm_position.length <= end:
-                break
-            end = mm_position.offset + mm_position.length
-            window_end = end + lookahead
-        # `_clip_prefill_chunk_end` would move such an end back into the item.
-        if end > start and 0 < request.num_tokens - end < lookahead:
-            end = request.num_tokens
-        return end - start
+    def _prefills_in_place(self, request: Request) -> bool:
+        """Whether a running request prefills at its place in `self.running`
+        instead of after the decodes. A chunk at a multimodal item that cannot
+        be split gets no tokens unless the whole item fits in the budget left,
+        so requests that start later must not go before it."""
+        return (
+            self.scheduler_config.disable_chunked_mm_input
+            and request.has_encoder_inputs
+            and not self.is_encoder_decoder
+        )
 
     def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
         scheduler_config = self.scheduler_config
