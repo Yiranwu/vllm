@@ -153,9 +153,12 @@ Two policies are supported via `--scheduling-policy`:
     budget in that one order: a waiting request goes ahead of the next chunk
     of a lower-priority prefill, provided a request slot and KV cache blocks
     are free for it, and running prefills continue in priority order rather
-    than in the order they started. When the KV cache is exhausted, the
-    running request with the lowest priority (highest `priority` value, then
-    latest arrival time) is preempted.
+    than in the order they started. When `--priority-aging-time` is set, a
+    request gains 1 priority level per configured interval since it arrived,
+    so lower-priority requests cannot starve under continuous high-priority
+    load; this effective priority decides the order above and the request
+    preempted. When the KV cache is exhausted, the running request with the
+    lowest effective priority (then latest arrival time) is preempted.
 
 ### Preemption
 
@@ -165,8 +168,8 @@ blocks are free:
 
 1. The preempted request's KV cache blocks are freed.
 2. Its progress is reset and it returns to the waiting queue. Under FCFS it
-    goes to the front of the queue; under Priority it is reinserted by
-    `(priority, arrival_time)`.
+    goes to the front of the queue; under Priority it is reinserted by its
+    priority key (accounting for `--priority-aging-time` when set).
 3. When re-admitted, it is recomputed rather than swapped back from CPU
     memory. Prefix caching or a KV connector can restore part of its progress
     immediately.
